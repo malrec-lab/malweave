@@ -23,7 +23,7 @@ def setup_job(tmp_path, monkeypatch):
         f"#!{sys.executable}\n"
         "import json, sys\n"
         "if '--version' in sys.argv:\n"
-        "    print('Synthetic DiE fixture')\n"
+        "    print('Synthetic DiE fixture 4.0.0')\n"
         "else:\n"
         "    print(json.dumps({'detects': [{'filetype': 'PE', 'values': "
         "[{'type': 'packer', 'name': 'Synthetic'}]}]}))\n"
@@ -176,7 +176,7 @@ def test_partial_die_failure_is_unknown_and_keeps_error_evidence(setup_job):
     run, job, _, _, die, _ = setup_job
     die.write_text(
         f"#!{sys.executable}\nimport json, sys\n"
-        "if '--version' in sys.argv: print('Synthetic DiE fixture')\n"
+        "if '--version' in sys.argv: print('Synthetic DiE fixture 4.0.0')\n"
         "elif '--deepscan' in sys.argv:\n"
         "    print('synthetic failure', file=sys.stderr)\n"
         "    sys.exit(1)\n"

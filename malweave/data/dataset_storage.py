@@ -13,39 +13,41 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 from malweave.config import PROJECT_ROOT
-from malweave.data.audit_reporting import METHOD, summarize
+from malweave.data.audit_reporting import METHOD, canonical_job_identity, summarize
+from malweave.data.dataset_specs import DATASET_SPECS, dataset_bucket, dataset_spec
+from malweave.data.die_tools import DIE_TIMEOUT_PER_MODE_SECONDS, require_die_version
 from malweave.data.s3_layout import (
     DATASET_RECEIPT,
     EXE_MANIFEST,
     INVENTORY,
-    RANDS_BENIGN,
-    RANDS_RANSOMWARE,
     RAW_PREFIX,
-    RAWMAL_LABELS,
     account_id,
-    dataset_bucket,
     sharded_key,
 )
 from malweave.data.storage_io import DataError, atomic_bytes, digest, durable_replace, job_lock
 from malweave.training.contracts import _private_path
 
-CORE = (INVENTORY, EXE_MANIFEST, "audit/packing.csv", "audit/native-dotnet.csv")
-ARTIFACTS = {
-    "inventory": INVENTORY,
-    "exe-manifest": EXE_MANIFEST,
+AUDIT_TABLES = {
     "packing": "audit/packing.csv",
     "native-dotnet": "audit/native-dotnet.csv",
-    "rawmal-labels": RAWMAL_LABELS,
-    "rands-benign": RANDS_BENIGN,
-    "rands-ransomware": RANDS_RANSOMWARE,
+}
+CORE = (INVENTORY, EXE_MANIFEST, *AUDIT_TABLES.values())
+RAW_PHASE = "raw-verified"
+SHARED_ARTIFACTS = {
+    "inventory": INVENTORY,
+    "exe-manifest": EXE_MANIFEST,
+    **AUDIT_TABLES,
 }
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,125}[a-z0-9]|[a-z0-9]")
 _JOB_STATE_KEY = re.compile(r"audit/jobs/[a-z0-9][a-z0-9-]*/state\.sqlite3")
-_LEGACY_AUDIT = {
-    "rands": "audit/legacy/packing-first-pass-10s.csv",
-    "assemblage": "audit/legacy/packing-die-4.0.0.csv",
-}
+
+
+def artifact_names() -> tuple[str, ...]:
+    names = dict(SHARED_ARTIFACTS)
+    for spec in DATASET_SPECS.values():
+        names.update(spec.artifacts)
+    return tuple(names)
 
 
 @contextmanager
@@ -61,18 +63,24 @@ def _s3_errors():
         raise DataError(f"AWS request failed ({type(error).__name__}).") from error
 
 
-def _client(profile: str | None):
+def _client(profile: str | None, *, max_pool_connections: int = 10):
     import boto3
     from botocore.config import Config
 
     return boto3.Session(profile_name=profile).client(
         "s3",
         region_name="ap-southeast-1",
-        config=Config(connect_timeout=5, read_timeout=60, retries={"total_max_attempts": 3}),
+        config=Config(
+            connect_timeout=5,
+            read_timeout=60,
+            max_pool_connections=max_pool_connections,
+            retries={"total_max_attempts": 3},
+        ),
     )
 
 
-def _release(client, args: dict[str, str], dataset: str) -> tuple[bytes, dict]:
+def _read_release(client, args: dict[str, str], dataset: str) -> tuple[bytes, dict, str | None]:
+    spec = dataset_spec(dataset)
     reply = client.get_object(**args, Key=DATASET_RECEIPT)
     with closing(reply["Body"]) as stream:
         content = stream.read()
@@ -80,25 +88,38 @@ def _release(client, args: dict[str, str], dataset: str) -> tuple[bytes, dict]:
         receipt = json.loads(content)
         hashes = receipt["digests"]
         evidence = receipt["audit_evidence"]
-        valid = (
-            receipt["dataset"] == dataset
-            and receipt["phase"] == "verified"
-            and all(_SHA256.fullmatch(hashes.get(key, "")) for key in CORE)
-            and isinstance(evidence, dict)
-            and all(
-                (
-                    key in CORE[2:]
-                    or key == _LEGACY_AUDIT.get(dataset)
-                    or _JOB_STATE_KEY.fullmatch(key)
-                )
-                and _SHA256.fullmatch(value)
-                for key, value in evidence.items()
+        phase = receipt["phase"]
+        if phase == RAW_PHASE:
+            allowed = {*CORE, *(key for _, key in spec.artifacts)}
+            valid = (
+                type(receipt["raw_sources"]) is int
+                and receipt["raw_sources"] > 0
+                and evidence == {}
+                and isinstance(hashes, dict)
+                and INVENTORY in hashes
+                and hashes.keys() <= allowed
+                and all(_SHA256.fullmatch(value) for value in hashes.values())
             )
-        )
+        else:
+            valid = (
+                phase == "verified"
+                and all(_SHA256.fullmatch(hashes.get(key, "")) for key in CORE)
+                and isinstance(evidence, dict)
+                and all(
+                    (key in CORE[2:] or _JOB_STATE_KEY.fullmatch(key)) and _SHA256.fullmatch(value)
+                    for key, value in evidence.items()
+                )
+            )
+        valid = valid and receipt["dataset"] == dataset
     except (ValueError, KeyError, TypeError, AttributeError):
         valid = False
     if not valid:
         raise DataError("Expected a verified dataset receipt with canonical artifact checksums.")
+    return content, receipt, reply.get("ETag")
+
+
+def _release(client, args: dict[str, str], dataset: str) -> tuple[bytes, dict]:
+    content, receipt, _ = _read_release(client, args, dataset)
     return content, receipt
 
 
@@ -115,13 +136,140 @@ def _head_checksum(head: dict) -> str:
         raise DataError("Expected a full-object SHA-256 checksum from S3.") from error
 
 
+def put_release_artifact(client, args, key: str, content: bytes, *, content_type: str) -> str:
+    """Write a verified artifact once and return its digest."""
+    from botocore.exceptions import ClientError
+
+    checksum = sha256(content).hexdigest()
+    try:
+        client.put_object(
+            **args,
+            Key=key,
+            Body=content,
+            ContentLength=len(content),
+            ChecksumSHA256=base64.b64encode(bytes.fromhex(checksum)).decode(),
+            ContentType=content_type,
+            IfNoneMatch="*",
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] not in {"412", "PreconditionFailed"}:
+            raise
+    head = client.head_object(**args, Key=key, ChecksumMode="ENABLED")
+    if head["ContentLength"] != len(content) or _head_checksum(head) != checksum:
+        raise DataError(f"A different object is already published at {key}.")
+    return checksum
+
+
+def publish_raw_release(
+    client,
+    args,
+    dataset: str,
+    *,
+    inventory: bytes,
+    raw_sources: int,
+    raw_bytes: int,
+    scope: dict,
+    metadata: dict[str, bytes],
+) -> str:
+    """Publish the shared RAW receipt after an importer verifies its source objects."""
+    from botocore.exceptions import ClientError
+
+    spec = dataset_spec(dataset)
+    if raw_sources != spec.raw_sources or raw_bytes < 1:
+        raise DataError(f"RAW source counts differ from the registered {dataset} release.")
+    if metadata.keys() - set(dict(spec.artifacts).values()):
+        raise DataError("The RAW release contains unregistered metadata.")
+    artifacts = {INVENTORY: inventory, **metadata}
+    digests = {key: sha256(payload).hexdigest() for key, payload in artifacts.items()}
+    existing = None
+    try:
+        _, existing = _release(client, args, dataset)
+    except ClientError as error:
+        if error.response["Error"]["Code"] not in {"404", "NoSuchKey", "NotFound"}:
+            raise
+    if existing is not None and (
+        existing["phase"] != RAW_PHASE
+        or existing["raw_sources"] != raw_sources
+        or any(existing["digests"].get(key) != value for key, value in digests.items())
+    ):
+        raise DataError("The published RAW receipt describes a different release.")
+
+    for key, payload in artifacts.items():
+        content_type = "text/csv" if key.endswith(".csv") else "application/octet-stream"
+        if key.endswith(".gz"):
+            content_type = "application/gzip"
+        put_release_artifact(client, args, key, payload, content_type=content_type)
+    if existing is None:
+        receipt = {
+            "dataset": dataset,
+            "phase": RAW_PHASE,
+            "raw_sources": raw_sources,
+            "raw_bytes": raw_bytes,
+            "scope": scope,
+            "audit_evidence": {},
+            "digests": digests,
+        }
+        content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+        put_release_artifact(
+            client, args, DATASET_RECEIPT, content, content_type="application/json"
+        )
+    return digests[INVENTORY]
+
+
+def register_raw_artifacts(
+    client, args, dataset: str, inventory_hash: str, artifacts: dict[str, str]
+):
+    """Advertise a derived table while preserving the RAW inventory and any concurrent additions."""
+    from botocore.exceptions import ClientError
+
+    allowed = {*CORE[1:], *(key for _, key in dataset_spec(dataset).artifacts)}
+    if artifacts.keys() - allowed or any(
+        not _SHA256.fullmatch(value) for value in artifacts.values()
+    ):
+        raise DataError("Derived artifacts must use registered keys and SHA-256 digests.")
+    for _ in range(3):
+        _, receipt, etag = _read_release(client, args, dataset)
+        known = receipt["digests"]
+        if receipt["phase"] != RAW_PHASE or known[INVENTORY] != inventory_hash:
+            raise DataError("Recheck the current RAW receipt before publishing derived artifacts.")
+        if any(key in known and known[key] != value for key, value in artifacts.items()):
+            raise DataError("The RAW receipt already references different derived artifacts.")
+        if all(key in known for key in artifacts):
+            return
+        if not etag:
+            raise DataError("The RAW receipt has no ETag for conditional update.")
+        receipt["digests"] = {**known, **artifacts}
+        content = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+        try:
+            client.put_object(
+                **args,
+                Key=DATASET_RECEIPT,
+                Body=content,
+                ChecksumSHA256=base64.b64encode(sha256(content).digest()).decode(),
+                ContentType="application/json",
+                IfMatch=etag,
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] not in {
+                "409",
+                "412",
+                "ConditionalRequestConflict",
+                "PreconditionFailed",
+            }:
+                raise
+        else:
+            return
+    raise DataError("The RAW receipt changed concurrently; retry publication.")
+
+
 def _destination(dataset: str) -> dict[str, str]:
     owner = account_id()
     return {"Bucket": dataset_bucket(dataset, owner), "ExpectedBucketOwner": owner}
 
 
 def dataset_input_dir(dataset: str) -> Path:
-    return Path("data/interim/s3") / dataset
+    dataset_spec(dataset)
+    return Path("data/interim") / dataset
 
 
 def _private_input_dir(path: Path) -> None:
@@ -176,15 +324,19 @@ def fetch_dataset(
     """Stage verified release tables using the bucket-relative paths."""
     directory = (directory or dataset_input_dir(dataset)).expanduser()
     _private_input_dir(directory)
-    keys = {artifact: ARTIFACTS[artifact] for artifact in artifacts}
-    if "rawmal-labels" in keys and dataset != "rawmal":
-        raise DataError("RawMal-TF task labels require --dataset rawmal.")
-    if dataset != "rands" and keys.keys() & {"rands-benign", "rands-ransomware"}:
-        raise DataError("RanDS labels require --dataset rands.")
+    allowed = {**SHARED_ARTIFACTS, **dict(dataset_spec(dataset).artifacts)}
+    if invalid := set(artifacts) - allowed.keys():
+        raise DataError(f"Artifacts not registered for {dataset}: {', '.join(sorted(invalid))}.")
+    keys = {artifact: allowed[artifact] for artifact in artifacts}
     args = _destination(dataset)
     with job_lock(directory), _s3_errors():
         client = _client(profile)
         content, receipt = _release(client, args, dataset)
+        if receipt["phase"] == RAW_PHASE and (
+            missing := keys.values() - receipt["digests"].keys()
+        ):
+            paths = ", ".join(sorted(missing))
+            raise DataError(f"Artifacts are not published in this RAW release: {paths}.")
         results = {}
         for name, key in keys.items():
             path = directory / key
@@ -209,78 +361,105 @@ def verify_dataset(dataset: str, *, profile: str | None = None) -> dict:
     with _s3_errors():
         client = _client(profile)
         _, receipt = _release(client, args, dataset)
-        checks = {**receipt["audit_evidence"], **{key: receipt["digests"][key] for key in CORE}}
+        keys = receipt["digests"] if receipt["phase"] == RAW_PHASE else CORE
+        checks = {**receipt["audit_evidence"], **{key: receipt["digests"][key] for key in keys}}
         for key, expected in checks.items():
             head = client.head_object(**args, Key=key, ChecksumMode="ENABLED")
             if _head_checksum(head) != expected:
                 raise DataError(f"S3 artifact checksum mismatch for {key}.")
-    return {"dataset": dataset, "phase": "verified", "checked_artifacts": len(checks)}
+    return {"dataset": dataset, "phase": receipt["phase"], "checked_artifacts": len(checks)}
 
 
-def _snapshot(job: Path, target: Path, dataset: str, inventory: Path) -> str:
+def inventory_identities(inventory: Path) -> dict[str, tuple[str, int, str]]:
+    with inventory.open(newline="", encoding="utf-8-sig") as stream:
+        return {
+            row["sha256"]: (row["s3_key"], int(row["size"]), row["etag"])
+            for row in csv.DictReader(stream)
+        }
+
+
+def validate_audit_job(source, job: Path, dataset: str, identities: dict) -> tuple[str, dict]:
+    """Verify a completed job against its published source identities."""
     from malweave.data.dataset_die import dataset_die_status, read_packing_evidence
     from malweave.data.pe_assessment import DIEC_MODES
 
+    fields = {row[1] for row in source.execute("PRAGMA table_info(source)")}
+    if "key" in fields:
+        result = summarize(job)
+        method, key_column = METHOD, "key"
+    elif "s3_key" in fields:
+        result = dataset_die_status(job)
+        method, key_column = "dataset-die", "s3_key"
+    else:
+        raise DataError("Unrecognized audit database.")
+    if result["dataset"] != dataset or result["method"] != method:
+        raise DataError("Audit database does not match the selected dataset and workflow.")
+    if (
+        not result["total"]
+        or result["pending"]
+        or (method == "dataset-die" and set(result["statuses"]) - {"success", "tool_error"})
+    ):
+        raise DataError("Finish the audit and resolve source identity or download errors first.")
+    if method == "dataset-die":
+        contract = json.loads(
+            source.execute("SELECT value FROM job WHERE key='contract'").fetchone()[0]
+        )
+        require_die_version(contract.get("die_version", ""))
+        if contract.get("timeout_per_mode_seconds") != DIE_TIMEOUT_PER_MODE_SECONDS:
+            raise DataError(
+                f"Shared packing evidence requires {DIE_TIMEOUT_PER_MODE_SECONDS} seconds per DiE mode."
+            )
+        saved = source.execute("SELECT value FROM job WHERE key='release'").fetchone()
+        release = json.loads(saved[0]) if saved else {}
+        if (
+            release.get("passed") is not True
+            or release.get("inventory_sources") != result["total"]
+        ):
+            raise DataError("Expected the job's passing DiE release audit.")
+        for sha, blob, checksum in source.execute(
+            "SELECT sha256,evidence_gzip,evidence_sha256 FROM result"
+        ):
+            evidence = read_packing_evidence(blob, checksum)
+            if (
+                evidence.get("source_sha256") != sha
+                or evidence.get("input_sha256") != sha
+                or evidence.get("source_hash_status") != "verified"
+                or set(evidence["packing"].get("modes", {})) != set(DIEC_MODES)
+                or set(evidence["packing"].get("reports", {})) != set(DIEC_MODES)
+            ):
+                raise DataError("Incomplete verified packing evidence for the audit job.")
+    for digest_value, key, size, etag in source.execute(
+        f"SELECT sha256,{key_column},size,etag FROM source"
+    ):
+        if key != sharded_key(RAW_PREFIX, digest_value) or identities.get(digest_value) != (
+            key,
+            size,
+            etag,
+        ):
+            raise DataError("Audit job sources differ from the published RAW inventory.")
+    if method == "dataset-die":
+        protocol = {key: value for key, value in contract.items() if key != "inventory_sha256"}
+    else:
+        identity = canonical_job_identity(
+            json.loads(source.execute("SELECT value FROM job WHERE key='identity'").fetchone()[0])
+        )
+        protocol = {
+            key: value
+            for key, value in identity.items()
+            if key not in {"sources_count", "sources_sha256", "excluded", "config"}
+        }
+        protocol["config"] = {
+            key: value
+            for key, value in identity.get("config", {}).items()
+            if key not in {"sha_list", "sha_list_sha256"}
+        }
+    return method, protocol
+
+
+def _snapshot(job: Path, target: Path, dataset: str, inventory: Path) -> str:
     incoming = job / "state.sqlite3"
     with closing(sqlite3.connect(incoming.resolve().as_uri() + "?mode=ro", uri=True)) as source:
-        fields = {row[1] for row in source.execute("PRAGMA table_info(source)")}
-        if "key" in fields:
-            result = summarize(job)
-            method, key_column = METHOD, "key"
-        elif "s3_key" in fields:
-            result = dataset_die_status(job)
-            method, key_column = "dataset-die", "s3_key"
-        else:
-            raise DataError("Unrecognized audit database.")
-        if result["dataset"] != dataset or result["method"] != method:
-            raise DataError("Audit database does not match the selected dataset and workflow.")
-        if (
-            not result["total"]
-            or result["pending"]
-            or (method == "dataset-die" and set(result["statuses"]) - {"success", "tool_error"})
-        ):
-            raise DataError(
-                "Finish the audit and resolve source identity or download errors first."
-            )
-        if method == "dataset-die":
-            contract = json.loads(
-                source.execute("SELECT value FROM job WHERE key='contract'").fetchone()[0]
-            )
-            if not re.search(r"(?<![0-9.])3\.21(?![0-9.])", contract.get("die_version", "")):
-                raise DataError("The shared packing layout uses DiE 3.21.")
-            saved = source.execute("SELECT value FROM job WHERE key='release'").fetchone()
-            release = json.loads(saved[0]) if saved else {}
-            if (
-                release.get("passed") is not True
-                or release.get("inventory_sources") != result["total"]
-            ):
-                raise DataError("Expected the job's passing DiE release audit.")
-            for sha, blob, checksum in source.execute(
-                "SELECT sha256,evidence_gzip,evidence_sha256 FROM result"
-            ):
-                evidence = read_packing_evidence(blob, checksum)
-                if (
-                    evidence.get("source_sha256") != sha
-                    or evidence.get("input_sha256") != sha
-                    or evidence.get("source_hash_status") != "verified"
-                    or set(evidence["packing"].get("modes", {})) != set(DIEC_MODES)
-                    or set(evidence["packing"].get("reports", {})) != set(DIEC_MODES)
-                ):
-                    raise DataError("Incomplete verified packing evidence for the audit job.")
-        with inventory.open(newline="", encoding="utf-8-sig") as stream:
-            identities = {
-                row["sha256"]: (row["s3_key"], int(row["size"]), row["etag"])
-                for row in csv.DictReader(stream)
-            }
-        for digest_value, key, size, etag in source.execute(
-            f"SELECT sha256,{key_column},size,etag FROM source"
-        ):
-            if key != sharded_key(RAW_PREFIX, digest_value) or identities.get(digest_value) != (
-                key,
-                size,
-                etag,
-            ):
-                raise DataError("Audit job sources differ from the published RAW inventory.")
+        method, _ = validate_audit_job(source, job, dataset, inventory_identities(inventory))
         with NamedTemporaryFile(dir=target.parent, prefix="audit-state-", delete=False) as out:
             os.fchmod(out.fileno(), 0o600)
             temporary = Path(out.name)

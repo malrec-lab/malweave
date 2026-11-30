@@ -1,15 +1,21 @@
 """Exercise live worker scheduling and evidence using synthetic PEs."""
 
+from contextlib import redirect_stdout
 import csv
 import gzip
 from hashlib import sha256
+import io
 import json
+from pathlib import Path
+import runpy
 import sqlite3
 import sys
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
+from malweave import cli
 from malweave.data import dataset_die as die
 from malweave.data.storage_io import DataError
 from tests.data.test_dataset_audit import FakeS3, _pe_bytes
@@ -46,7 +52,7 @@ def setup(monkeypatch, tmp_path):
         f"#!{sys.executable}\n"
         "import json, pathlib, sys, time\n"
         "if '--version' in sys.argv:\n"
-        "    print('fixture-die 3.21')\n"
+        "    print('fixture-die 4.0.0')\n"
         "else:\n"
         "    assert sys.argv[2] == '--json' and len(sys.argv) == 4\n"
         "    payload = pathlib.Path(sys.argv[3]).read_bytes()\n"
@@ -79,7 +85,13 @@ def setup(monkeypatch, tmp_path):
             )
         client = InventoryS3(objects)
         pinned = [{**row, "etag": client.etags[row["key"]]} for row in rows]
-        monkeypatch.setitem(die.RELEASES, dataset, len(rows))
+        from dataclasses import replace
+
+        from malweave.data.dataset_specs import DATASET_SPECS
+
+        monkeypatch.setitem(
+            DATASET_SPECS, dataset, replace(DATASET_SPECS[dataset], raw_sources=len(rows))
+        )
         monkeypatch.setattr(
             die, "load_sources_csv", lambda name, inventory: ([dict(r) for r in pinned], {})
         )
@@ -170,7 +182,7 @@ def test_older_job_contract_is_rejected(setup):
 
 def test_timeout_unknown_positive_and_bad_hash_keep_distinct_evidence(setup, monkeypatch):
     run, job, client, rows, _ = setup([0, 100, 101, 1])
-    monkeypatch.setattr(die, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(die, "DIE_TIMEOUT_PER_MODE_SECONDS", 1)
     key = rows[-1]["key"]
     changed = client.objects[key]
     client.objects[key] = changed[:-1] + b"\x09"
@@ -276,3 +288,115 @@ def test_retry_download_error_preserves_original_diagnosis(setup):
     with sqlite3.connect(job / "state.sqlite3") as db:
         assert db.execute("SELECT status FROM result_history").fetchall() == [("download_error",)]
         assert db.execute("SELECT status FROM result").fetchall() == [("success",)]
+
+
+@pytest.mark.parametrize("dataset", ["rands", "vera", "rawmal", "assemblage"])
+def test_kaggle_parts_restore_and_export_the_local_packing_schema(
+    setup, monkeypatch, tmp_path, dataset
+):
+    _, _, client, sources, scanner = setup([0, 1, 2], dataset)
+    inventory = tmp_path / "inventory.csv"
+    with inventory.open("w", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(("sha256", "s3_key", "size", "etag"))
+        writer.writerows((row["sha256"], row["key"], row["size"], row["etag"]) for row in sources)
+    labels = tmp_path / "labels.csv"
+    with labels.open("w", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(("sha256", "branch", "type_labels", "family_labels"))
+        writer.writerows((row["sha256"], "family", "[]", "[]") for row in sources)
+    runner = Path(__file__).resolve().parents[2] / "scripts/run-dataset-audit-kaggle.py"
+    main = runpy.run_path(str(runner))["main"]
+
+    fetched = []
+
+    def fetch(name, artifacts):
+        assert name == dataset
+        fetched.append(artifacts)
+        return {key: {"inventory": inventory, "rawmal-labels": labels}[key] for key in artifacts}
+
+    def call(command, **kwargs):
+        with redirect_stdout(io.StringIO()) as output:
+            assert cli.main(command[3:]) == 0
+        return output.getvalue()
+
+    def run_cli(job, log, options, budget, workflow):
+        with log.open("w", encoding="utf-8") as output, redirect_stdout(output):
+            code = cli.main(["data", workflow, "run", "--job-dir", str(job), *options])
+        return code, False
+
+    monkeypatch.setitem(main.__globals__, "fetch_dataset", fetch)
+    monkeypatch.setitem(
+        main.__globals__, "subprocess", SimpleNamespace(check_output=call, run=call)
+    )
+    monkeypatch.setitem(main.__globals__, "run_cli", run_cli)
+    monkeypatch.setattr(cli, "_packing_die_command", lambda _: str(scanner))
+    inputs = ["--inventory", str(inventory)] if dataset == "rawmal" else []
+    digest = sha256(inventory.read_bytes()).hexdigest()
+
+    def launch(part, scope, *options):
+        saved = tmp_path / f"output-{scope}"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                str(runner),
+                "full",
+                "--workflow",
+                "dataset-die",
+                "--dataset",
+                dataset,
+                "--job",
+                str(tmp_path / f"job-{scope}"),
+                "--output",
+                str(saved),
+                "--workers",
+                "2",
+                "--part",
+                str(part),
+                "--parts",
+                "2",
+                "--inventory-sha256",
+                digest,
+                *inputs,
+                *options,
+            ],
+        )
+        assert main() == 0
+        return saved
+
+    interrupted = launch(1, "pilot", "--limit", "1")
+    assert not (interrupted / "packing.csv").exists()
+    assert json.loads((interrupted / "summary.json").read_text())["pending"] == 1
+    first = launch(1, "part-01", "--restore", str(interrupted / "state.sqlite3"))
+    second = launch(2, "part-02")
+    seen = set()
+    for saved in (first, second):
+        assert {path.name for path in saved.iterdir()} == {
+            "state.sqlite3",
+            "packing.csv",
+            "summary.json",
+            "progress.json",
+            "tools.json",
+            "release-audit.json",
+            "sha-list.txt",
+            "console.log",
+        }
+        assert json.loads((saved / "summary.json").read_text())["pending"] == 0
+        assert json.loads((saved / "tools.json").read_text())["timeout_per_mode_seconds"] == 120
+        local_export = tmp_path / f"local-{saved.name}.csv"
+        die.export_dataset_die(saved, local_export)
+        assert (saved / "packing.csv").read_bytes() == local_export.read_bytes()
+        with local_export.open(newline="") as stream:
+            reader = csv.DictReader(stream)
+            records = list(reader)
+        assert len(reader.fieldnames) == 11
+        part_hashes = {row["sha256"] for row in records}
+        assert part_hashes == set((saved / "sha-list.txt").read_text().splitlines())
+        assert not (part_hashes & seen)
+        seen.update(part_hashes)
+        if dataset == "rawmal":
+            assert {row["source_label"] for row in records} == {"family"}
+    assert seen == {row["sha256"] for row in sources}
+    assert len(client.calls) == len(sources)
+    assert fetched == [("rawmal-labels",) if dataset == "rawmal" else ("inventory",)] * 3

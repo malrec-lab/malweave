@@ -66,13 +66,14 @@ def _load_project_environment(path: Path | None = None) -> None:
 
 
 def _packing_die_command(command: str) -> str:
-    from malweave.data.die_tools import PORTABLE_BASE
+    from malweave.data.die_tools import PORTABLE_BINARY, PORTABLE_LIBRARIES
 
-    portable = PROJECT_ROOT / PORTABLE_BASE
-    if command == "diec" and (portable / "diec").is_file():
+    binary = PROJECT_ROOT / PORTABLE_BINARY
+    if command == "diec" and binary.is_file():
         existing = os.environ.get("LD_LIBRARY_PATH")
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(portable), existing)))
-        return str(portable / "diec")
+        libraries = PROJECT_ROOT / PORTABLE_LIBRARIES
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(libraries), existing)))
+        return str(binary)
     return command
 
 
@@ -81,9 +82,12 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     data = commands.add_parser("data", help="Inspect and prepare research datasets.")
     data_commands = data.add_subparsers(dest="data_command", required=True)
-    from malweave.data.dataset_storage import ARTIFACTS
-    from malweave.data.s3_layout import DATASET_SLUGS
+    from malweave.data.dataset_specs import DATASET_SPECS
+    from malweave.data.dataset_storage import AUDIT_TABLES, artifact_names
+    from malweave.data.die_tools import DIE_TIMEOUT_PER_MODE_SECONDS, FILE_TIMEOUT_SECONDS
+    from malweave.data.rands_raw_import import add_parser as add_rands_import_parser
 
+    add_rands_import_parser(data_commands)
     storage = data_commands.add_parser(
         "dataset-storage", help="Read a published dataset or save audit evidence."
     )
@@ -92,25 +96,37 @@ def _parser() -> argparse.ArgumentParser:
         ("verify", "Check published table and evidence checksums."),
         ("fetch", "Stage approved tables under the shared local input directory."),
         ("publish-audit", "Publish a completed audit SQLite database under its job ID."),
+        ("audit-table", "Build and optionally publish a full-dataset audit CSV."),
     ):
         command = storage_actions.add_parser(action, help=help_text)
-        command.add_argument("--dataset", choices=tuple(DATASET_SLUGS), required=True)
+        command.add_argument("--dataset", choices=tuple(DATASET_SPECS), required=True)
         command.add_argument(
             "--profile", help="AWS profile; defaults to the normal AWS credential chain."
         )
         if action == "fetch":
-            command.add_argument("--artifact", action="append", choices=tuple(ARTIFACTS))
+            command.add_argument("--artifact", action="append", choices=artifact_names())
             command.add_argument("--output-dir", type=Path)
         if action == "publish-audit":
             command.add_argument("--job-dir", type=Path, required=True)
-    rawmal_exe = data_commands.add_parser(
-        "rawmal-exe", help="Extract RawMal-TF PE executable sections in resumable S3 batches."
+        if action == "audit-table":
+            command.add_argument("--audit", choices=tuple(AUDIT_TABLES), required=True)
+            command.add_argument("--job-dir", type=Path, action="append", required=True)
+            command.add_argument("--output-dir", type=Path)
+            command.add_argument("--publish", action="store_true")
+    shared_exe = data_commands.add_parser(
+        "dataset-exe", help="Extract the shared EXE representation from a canonical RAW inventory."
     )
-    rawmal_exe.add_argument("--job-dir", type=Path, required=True)
-    rawmal_exe.add_argument("--bucket", required=True)
-    rawmal_exe.add_argument("--account", required=True)
-    rawmal_exe.add_argument("--profile", required=True)
-    rawmal_exe.add_argument("--limit", type=int, help="Stop after this many attempted sources.")
+    shared_exe.add_argument("--dataset", choices=tuple(DATASET_SPECS), required=True)
+    shared_exe.add_argument("--job-dir", type=Path, required=True)
+    shared_exe.add_argument("--profile", help="AWS profile for S3 access.")
+    shared_exe.add_argument("--workers", type=int, default=16)
+    shared_exe.add_argument("--limit", type=int)
+    shared_exe.add_argument("--resume", action="store_true")
+    vera_labels = data_commands.add_parser(
+        "vera-labels", help="Verify and publish VERA source states from the original ZIP."
+    )
+    vera_labels.add_argument("--archive", type=Path, required=True)
+    vera_labels.add_argument("--profile", help="AWS profile for S3 access.")
     dataset_audit = data_commands.add_parser(
         "dataset-audit",
         help="Native/.NET classification with one full download per source.",
@@ -122,7 +138,7 @@ def _parser() -> argparse.ArgumentParser:
     dataset_audit.add_argument("--job-dir", type=Path, required=True)
     dataset_audit.add_argument(
         "--dataset",
-        choices=("rands", "rawmal", "vera", "assemblage"),
+        choices=tuple(DATASET_SPECS),
         help="Required for `run`; other actions use the job identity.",
     )
     dataset_audit.add_argument(
@@ -140,9 +156,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     dataset_die.add_argument("action", choices=("run", "status", "export"))
     dataset_die.add_argument("--job-dir", type=Path, required=True)
-    dataset_die.add_argument(
-        "--dataset", choices=("rands", "vera", "rawmal", "assemblage"), help="Required for run."
-    )
+    dataset_die.add_argument("--dataset", choices=tuple(DATASET_SPECS), help="Required for run.")
     dataset_die.add_argument("--inventory", type=Path, help="Use an explicit local inventory CSV.")
     dataset_die.add_argument("--workers", type=int, default=16)
     dataset_die.add_argument("--limit", type=int, help="Maximum pending sources for this run.")
@@ -154,7 +168,9 @@ def _parser() -> argparse.ArgumentParser:
     dataset_die.add_argument("--labels-csv", type=Path, help="RawMal-TF SHA-256 task labels.")
     dataset_die.add_argument("--sha-list", type=Path, help="One selected SHA-256 per line.")
     dataset_die.add_argument(
-        "--timeout-per-mode", type=int, help="Seconds allowed for each DiE mode (default 10)."
+        "--timeout-per-mode",
+        type=int,
+        help=f"Seconds allowed for each DiE mode (default {DIE_TIMEOUT_PER_MODE_SECONDS}).",
     )
     dataset_die.add_argument(
         "--output", type=Path, help="Defaults to packing.csv in the job directory."
@@ -193,7 +209,7 @@ def _parser() -> argparse.ArgumentParser:
         default="separate",
         help="Experimental shared-full imports/analyzes once and runs both scripts in one JVM.",
     )
-    data_commands.add_parser("die-setup", help="Install the pinned portable DiE scanner.")
+    data_commands.add_parser("die-setup", help="Install the pinned DiE CLI, rules and runtime.")
     experiment = commands.add_parser("experiment", help="Freeze and run declared experiments.")
     experiment_commands = experiment.add_subparsers(dest="experiment_command", required=True)
 
@@ -496,8 +512,10 @@ def _parser() -> argparse.ArgumentParser:
         default="diec",
         help="Path or PATH command for Detect-It-Easy's diec binary.",
     )
-    assess_pe.add_argument("--file-timeout-seconds", type=float, default=10.0)
-    assess_pe.add_argument("--die-timeout-seconds", type=float, default=10.0)
+    assess_pe.add_argument("--file-timeout-seconds", type=float, default=FILE_TIMEOUT_SECONDS)
+    assess_pe.add_argument(
+        "--die-timeout-seconds", type=float, default=DIE_TIMEOUT_PER_MODE_SECONDS
+    )
     assess_pe.add_argument("--workers", type=int, default=1)
     assess_pe.add_argument(
         "--resume", action="store_true", help="Continue the exact state-db job."
@@ -679,6 +697,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     _load_project_environment()
 
     try:
+        if args.command == "data" and args.data_command == "rands-import-raw":
+            from malweave.data.rands_raw_import import dispatch
+
+            print(json.dumps(dispatch(args), indent=2))
+            return 0
         if args.command == "data" and args.data_command == "dataset-storage":
             from malweave.data.dataset_storage import (
                 fetch_dataset,
@@ -695,8 +718,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     artifacts=tuple(args.artifact or ("inventory",)),
                     profile=args.profile,
                 )
-            else:
+            elif args.action == "publish-audit":
                 result = publish_audit_job(args.dataset, args.job_dir, profile=args.profile)
+            else:
+                from malweave.data.audit_release import build_audit_table
+
+                result = build_audit_table(
+                    args.dataset,
+                    args.audit,
+                    args.job_dir,
+                    output_dir=args.output_dir,
+                    profile=args.profile,
+                    publish=args.publish,
+                )
             print(json.dumps(result, indent=2, default=str))
             return 0
         if args.command == "data" and args.data_command == "dataset-audit":
@@ -729,16 +763,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(json.dumps(summary, indent=2, sort_keys=True))
             return 1 if summary["retryable_errors"] or summary["version_mismatches"] else 0
-        if args.command == "data" and args.data_command == "rawmal-exe":
-            from malweave.data.rawmal_exe import run_rawmal_exe
+        if args.command == "data" and args.data_command == "dataset-exe":
+            from malweave.data.dataset_exe import run_dataset_exe
 
-            result = run_rawmal_exe(
+            result = run_dataset_exe(
+                args.dataset,
                 args.job_dir,
-                args.bucket,
-                args.account,
-                args.profile,
+                profile=args.profile,
+                workers=args.workers,
                 limit=args.limit,
+                resume=args.resume,
             )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "data" and args.data_command == "vera-labels":
+            from zipfile import BadZipFile, ZipFile
+
+            from malweave.data.vera_labels import sync_vera_labels
+
+            try:
+                with ZipFile(args.archive) as archive:
+                    result = sync_vera_labels(archive, profile=args.profile)
+            except BadZipFile as error:
+                raise DataError("The VERA input must be the official ZIP archive.") from error
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.command == "data" and args.data_command == "rands-ghidra":
@@ -861,7 +908,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 locations,
                 args.state_db,
                 file_command=args.file_command,
-                die_command=args.die_command,
+                die_command=_packing_die_command(args.die_command),
                 file_timeout_seconds=args.file_timeout_seconds,
                 die_timeout_seconds=args.die_timeout_seconds,
                 workers=args.workers,

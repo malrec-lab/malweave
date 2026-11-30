@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import csv
 import json
 from pathlib import Path
 import shutil
@@ -13,7 +14,9 @@ import subprocess
 import sys
 from threading import Event, Timer
 
+from malweave.data.dataset_specs import DATASET_SPECS, dataset_spec
 from malweave.data.dataset_storage import fetch_dataset
+from malweave.data.storage_io import digest
 
 
 def audit_cli(action: str, job: Path, *options: str, workflow: str = "dataset-audit") -> list[str]:
@@ -78,12 +81,19 @@ def run_cli(
         return process.wait(), timed_out.is_set()
 
 
+def write_packing_part(inventory: Path, target: Path, part: int, parts: int) -> None:
+    """Select disjoint parts in sorted SHA-256 order, independent of CSV row order."""
+    with inventory.open(newline="", encoding="utf-8-sig") as stream:
+        sources = sorted(row["sha256"] for row in csv.DictReader(stream))
+    if len(sources) < parts:
+        raise ValueError("Use at most one part per inventory source.")
+    target.write_text("\n".join(sources[part - 1 :: parts]) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("pilot", "full"))
-    parser.add_argument(
-        "--dataset", choices=("rands", "vera", "assemblage", "rawmal"), default="vera"
-    )
+    parser.add_argument("--dataset", choices=tuple(DATASET_SPECS), default="vera")
     parser.add_argument("--limit", type=int, help="Maximum sources attempted in full mode.")
     parser.add_argument(
         "--workflow", choices=("dataset-audit", "dataset-die"), default="dataset-audit"
@@ -91,6 +101,9 @@ def main() -> int:
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--labels-csv", type=Path)
     parser.add_argument("--sha-list", type=Path)
+    parser.add_argument("--part", type=int, default=1, help="One-based DiE part number.")
+    parser.add_argument("--parts", type=int, default=1, help="Number of disjoint DiE parts.")
+    parser.add_argument("--inventory-sha256", help="Published inventory digest for a split run.")
     parser.add_argument("--timeout-per-mode", type=int)
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -106,8 +119,13 @@ def main() -> int:
     packing = args.workflow == "dataset-die"
     if packing and args.mode != "full":
         parser.error("dataset-die requires full mode. Use --sha-list for a subset.")
-    if not packing and (args.sha_list is not None or args.timeout_per_mode is not None):
-        parser.error("--sha-list and --timeout-per-mode require the dataset-die workflow")
+    if not 1 <= args.part <= args.parts:
+        parser.error("--part must be between 1 and --parts")
+    if args.parts > 1 and (args.sha_list is not None or not args.inventory_sha256):
+        parser.error("A split run needs --inventory-sha256 and cannot use --sha-list")
+    packing_options = (args.sha_list, args.timeout_per_mode, args.inventory_sha256, args.parts > 1)
+    if not packing and any(packing_options):
+        parser.error("DiE selection and timeout options require the dataset-die workflow")
 
     job = args.job.resolve()
     output = args.output.resolve()
@@ -116,13 +134,22 @@ def main() -> int:
     job.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
     inventory, labels = args.inventory, args.labels_csv
-    if inventory is None:
-        artifacts = ("inventory",)
-        if packing and args.dataset == "rawmal" and labels is None:
-            artifacts += ("rawmal-labels",)
-        published = fetch_dataset(args.dataset, job / "inputs", artifacts=artifacts)
-        inventory = published["inventory"]
-        labels = labels or published.get("rawmal-labels")
+    artifacts = [] if inventory else ["inventory"]
+    label_spec = dataset_spec(args.dataset).audit_labels
+    if packing and label_spec is not None and labels is None:
+        artifacts.append(label_spec.artifact)
+    if artifacts:
+        published = fetch_dataset(args.dataset, artifacts=tuple(artifacts))
+        inventory = inventory or published.get("inventory")
+        if label_spec is not None and labels is None:
+            labels = published.get(label_spec.artifact)
+    if args.inventory_sha256 and digest(inventory) != args.inventory_sha256:
+        parser.error("Inventory differs from the pinned inventory SHA-256")
+
+    sha_list = args.sha_list
+    if args.parts > 1:
+        sha_list = output / "sha-list.txt"
+        write_packing_part(inventory, sha_list, args.part, args.parts)
     database = job / "state.sqlite3"
     if args.restore and not database.exists():
         copy_checkpoint(args.restore, database)
@@ -147,8 +174,8 @@ def main() -> int:
         options.append("--retry-errors")
         if packing and labels:
             options.extend(["--labels-csv", str(labels.resolve())])
-        if args.sha_list is not None:
-            options.extend(["--sha-list", str(args.sha_list)])
+        if sha_list is not None:
+            options.extend(["--sha-list", str(sha_list.resolve())])
         if args.timeout_per_mode is not None:
             options.extend(["--timeout-per-mode", str(args.timeout_per_mode)])
         if args.limit is not None:
@@ -161,8 +188,8 @@ def main() -> int:
     else:
         code, interrupted = 0, False
 
-    if packing and args.sha_list is not None and code not in (0, 1, 130):
-        raise RuntimeError("Selected DiE run failed. See console.log for details.")
+    if packing and code not in (0, 1, 130):
+        raise RuntimeError("DiE run failed. See console.log for details.")
 
     if packing:
         for name in ("progress.json", "tools.json", "release-audit.json"):

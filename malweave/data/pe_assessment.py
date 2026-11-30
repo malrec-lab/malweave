@@ -12,6 +12,8 @@ import subprocess
 import time
 from typing import Any
 
+from malweave.data.die_tools import die_database_arguments
+
 DIEC_MODES = ("recursive", "deep", "heuristic")
 OBFUSCATION_TYPES = frozenset(
     {
@@ -42,9 +44,10 @@ def architecture_from_file(description: str) -> str:
     return "unknown"  # PE32 alone does not prove an x86 instruction set.
 
 
-def _types(value: Any) -> set[str]:
+def obfuscation_types(value: Any) -> set[str]:
+    """Return canonical obfuscation categories from a DiE report tree."""
     if isinstance(value, dict):
-        # DiE 3.21 emits lowercase names; older RawByteClf reports use title case.
+        # Signature categories can use different capitalization across releases.
         type_name = value.get("type")
         canonical = next(
             (
@@ -56,10 +59,10 @@ def _types(value: Any) -> set[str]:
         )
         found = {canonical} if canonical else set()
         for child in value.values():
-            found.update(_types(child))
+            found.update(obfuscation_types(child))
         return found
     if isinstance(value, list):
-        return set().union(*(_types(child) for child in value))
+        return set().union(*(obfuscation_types(child) for child in value))
     return set()
 
 
@@ -98,9 +101,10 @@ def assess_packing(command: str, path: Path, timeout: float) -> dict[str, Any]:
     modes: dict[str, str] = {}
     reports: dict[str, Any] = {}
     found: set[str] = set()
+    database = die_database_arguments(command)
     for mode in DIEC_MODES:
         started = time.monotonic()
-        arguments = [command, f"--{mode}scan", "--json", str(path)]
+        arguments = [command, f"--{mode}scan", "--json", *database, str(path)]
         record: dict[str, Any] = {"command": arguments}
         reports[mode] = record
         try:
@@ -135,7 +139,7 @@ def assess_packing(command: str, path: Path, timeout: float) -> dict[str, Any]:
             ):
                 modes[mode] = "invalid_report"
                 continue
-            found.update(_types(detects))
+            found.update(obfuscation_types(detects))
             modes[mode] = "success"
         except subprocess.TimeoutExpired as error:
             modes[mode] = "timeout"

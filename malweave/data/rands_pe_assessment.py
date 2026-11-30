@@ -20,24 +20,15 @@ from typing import Any
 
 from malweave.config import PROJECT_ROOT
 from malweave.data.dataset_config import RandsDatasetConfig, RandsDatasetLocations
+from malweave.data.die_tools import (
+    DIE_TIMEOUT_PER_MODE_SECONDS,
+    FILE_TIMEOUT_SECONDS,
+    die_database_arguments,
+)
+from malweave.data.pe_assessment import DIEC_MODES, obfuscation_types
 from malweave.data.rands import _validate_manifest_path, hash_file_sha256, inspect_rands
 
 ASSESSMENT_SCHEMA_VERSION = "1"
-DIEC_MODES = ("recursive", "deep", "heuristic")
-OBFUSCATION_TYPES = frozenset(
-    {
-        "Packer",
-        "Protector",
-        "Protection",
-        "Crypter",
-        "Cryptor",
-        "patcher",
-        "scrambler",
-        "sfx",
-        "Archive",
-        "Joiner",
-    }
-)
 PE_ASSESSMENT_FIELDS = (
     "source_sha256",
     "label",
@@ -287,26 +278,6 @@ def _architecture_from_file(description: str) -> str:
     return "not_pe"
 
 
-def _find_obfuscation_types(value: Any) -> set[str]:
-    found: set[str] = set()
-    if isinstance(value, dict):
-        type_name = value.get("type")
-        if isinstance(type_name, str):
-            # DiE 3.21 can emit lowercase types; retain canonical output names.
-            canonical = next(
-                (name for name in OBFUSCATION_TYPES if name.casefold() == type_name.casefold()),
-                None,
-            )
-            if canonical is not None:
-                found.add(canonical)
-        for child in value.values():
-            found.update(_find_obfuscation_types(child))
-    elif isinstance(value, list):
-        for child in value:
-            found.update(_find_obfuscation_types(child))
-    return found
-
-
 def _json_from_diec(stdout: str) -> Any:
     start, end = stdout.find("{"), stdout.rfind("}")
     if start < 0 or end < start:
@@ -344,10 +315,11 @@ def _run_diec(
     modes: dict[str, str] = {}
     detected_types: set[str] = set()
     errors: list[str] = []
+    database = die_database_arguments(command)
     for mode in DIEC_MODES:
         try:
             completed = subprocess.run(
-                [command, f"--{mode}scan", "--json", str(path)],
+                [command, f"--{mode}scan", "--json", *database, str(path)],
                 capture_output=True,
                 check=False,
                 text=True,
@@ -374,7 +346,7 @@ def _run_diec(
             errors.append(f"die_{mode}_invalid_json")
             continue
         modes[mode] = "success"
-        detected_types.update(_find_obfuscation_types(report))
+        detected_types.update(obfuscation_types(report))
 
     if len(modes) == len(DIEC_MODES) and all(status == "success" for status in modes.values()):
         status = "success"
@@ -620,8 +592,8 @@ def assess_rands_pe(
     *,
     file_command: str = "file",
     die_command: str = "diec",
-    file_timeout_seconds: float = 10.0,
-    die_timeout_seconds: float = 10.0,
+    file_timeout_seconds: float = FILE_TIMEOUT_SECONDS,
+    die_timeout_seconds: float = DIE_TIMEOUT_PER_MODE_SECONDS,
     workers: int = 1,
     resume: bool = False,
     limit: int | None = None,

@@ -13,9 +13,9 @@ documentation for the branch you are browsing.
 | I want to | Start here |
 | --- | --- |
 | Audit RanDS, VERA, RawMal-TF or Assemblage | [PE audit and EXE preparation](docs/mkdocs/docs/workflows/data-preparation.md) |
-| Find datasets, manifests or audit results | [Dataset catalog](docs/mkdocs/docs/datasets/index.md) and [S3 layout](docs/mkdocs/docs/datasets/s3-layout.md) |
-| Reproduce earlier RanDS experiments | [LMLM checkpoint experiments and MalConvGCT baselines](docs/mkdocs/docs/workflows/lmlm-checkpoints.md) |
-| Find the RanDS scratch baseline | [Paused EXE scratch workflow](docs/mkdocs/docs/workflows/rands-scratch.md) |
+| Find official datasets, manifests and audit results | [Dataset catalog](docs/mkdocs/docs/datasets/index.md) and [S3 layout](docs/mkdocs/docs/datasets/s3-layout.md) |
+| Run checkpoint experiments and MalConvGCT baselines | [LMLM checkpoint experiments and MalConvGCT baselines](docs/mkdocs/docs/workflows/lmlm-checkpoints.md) |
+| Find the RanDS scratch baseline | [RanDS EXE scratch workflow](docs/mkdocs/docs/workflows/rands-scratch.md) |
 | Follow the proposed full-EXE Mini/Tiny BiMamba study | [Research overview and implementation status](docs/mkdocs/docs/workflows/research-protocol.md) |
 
 ## Develop locally

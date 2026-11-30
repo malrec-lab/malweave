@@ -181,7 +181,7 @@ def audit_env(monkeypatch, tmp_path):
         monkeypatch.setattr(da, "_s3_client", lambda profile=None: client)
         monkeypatch.setattr(da, "require_published_inventory", lambda *args, **kwargs: None)
         rows = [{**row, "etag": client.etags[row["key"]], "bucket": "bucket"} for row in rows]
-        monkeypatch.setattr(da, "load_sources_csv", lambda dataset: (rows, {}))
+        monkeypatch.setattr(da, "load_sources_csv", lambda dataset, inventory=None: (rows, {}))
 
         def run(**kwargs):
             kwargs.setdefault("job_dir", tmp_path / "job")
@@ -614,19 +614,14 @@ def test_finished_job_survives_wal_removal(audit_env):
     assert count == 1
 
 
-def test_load_sources_csv_reads_and_validates(tmp_path, monkeypatch):
+def test_load_sources_csv_reads_and_validates(tmp_path):
     csv_path = tmp_path / "files.csv"
     csv_path.write_text(
         "sha256,s3_key,size,etag,label,clr_present,machine\n"
         + f'{"a" * 64},representations/raw/aa/{"a" * 64},100,"etag-1",benign,0,0x14c\n'
         + f'{"b" * 64},representations/raw/bb/{"b" * 64},200,"etag-2",,1,0x8664\n'
     )
-    monkeypatch.setitem(
-        da.DATASETS,
-        "assemblage",
-        csv_path,
-    )
-    rows, excluded = da.load_sources_csv("assemblage")
+    rows, excluded = da.load_sources_csv("assemblage", csv_path)
     assert len(rows) == 2
     assert rows[0]["bucket"] == "malweave-assemblage-123456789012"
     assert rows[0]["label"] == "benign"
@@ -636,13 +631,8 @@ def test_load_sources_csv_reads_and_validates(tmp_path, monkeypatch):
 
     bad = tmp_path / "bad.csv"
     bad.write_text("sha256,s3_key,size,etag\n" + 'zz,raw/00/x,1,"e"\n')
-    monkeypatch.setitem(
-        da.DATASETS,
-        "assemblage",
-        bad,
-    )
     with pytest.raises(da.DataError, match="invalid sha256"):
-        da.load_sources_csv("assemblage")
+        da.load_sources_csv("assemblage", bad)
 
 
 @pytest.mark.parametrize(

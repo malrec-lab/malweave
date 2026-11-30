@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import random
 
-from malweave.data.dataset_audit import DATASETS, load_sources_csv
+from malweave.data.dataset_inventory import load_sources_csv
+from malweave.data.dataset_specs import DATASET_SPECS
 from malweave.data.storage_io import atomic_bytes
 from malweave.training.contracts import _private_path
 
@@ -52,7 +53,7 @@ def _select(rows: list[dict], limit: int) -> list[tuple[dict, tuple]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", choices=sorted(DATASETS), required=True)
+    parser.add_argument("--dataset", choices=sorted(DATASET_SPECS), required=True)
     parser.add_argument(
         "--output", type=Path, required=True, help="New .txt file of selected hashes."
     )

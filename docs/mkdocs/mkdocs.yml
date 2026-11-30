@@ -9,7 +9,7 @@ nav:
   - Home: index.md
   - Research:
       - Overview: workflows/research-protocol.md
-      - "Earlier RanDS checkpoint experiments": workflows/lmlm-checkpoints.md
+      - LMLM checkpoints and MalConvGCT: workflows/lmlm-checkpoints.md
       - RanDS scratch baseline: workflows/rands-scratch.md
       - Data preparation: workflows/data-preparation.md
   - Development:
@@ -21,4 +21,6 @@ nav:
       - Overview: datasets/index.md
       - "S3 layout": datasets/s3-layout.md
       - RanDS: datasets/rands.md
+      - VERA: datasets/vera.md
+      - RawMal-TF: datasets/rawmal-tf.md
       - Assemblage: datasets/assemblage.md
