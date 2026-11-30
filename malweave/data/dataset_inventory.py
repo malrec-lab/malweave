@@ -23,6 +23,16 @@ def source_rows_digest(rows: Iterable[dict]) -> str:
     return sha256(canonical.encode()).hexdigest()
 
 
+def select_inventory_part(sources: Iterable[str], part: int, parts: int) -> list[str]:
+    """Select a balanced, one-based round-robin part in sorted SHA-256 order."""
+    ordered = sorted(sources)
+    if not 1 <= part <= parts <= len(ordered):
+        raise DataError(
+            "Use a part between 1 and the number of parts, with at most one per source."
+        )
+    return ordered[part - 1 :: parts]
+
+
 def load_sources_csv(
     dataset: str, inventory: Path | None = None
 ) -> tuple[list[dict], dict[str, int]]:

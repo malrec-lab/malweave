@@ -130,13 +130,50 @@ The extractor concatenates sections marked executable or code in section-table
 order, clipping byte ranges to the file end or the next section. SQLite records
 per-source outcomes and structured LIEF evidence. Identical EXE bytes share an
 S3 object keyed by EXE SHA-256. The runner reserves 5 GiB of free disk in addition
-to its active staging needs.
+to its active staging needs and starts a new source as a worker becomes free.
 
 Use `--limit` for a bounded run and `--resume` with the same job directory to
 continue. At completion the runner writes and registers
 `representations/exe/manifest.csv` and publishes the SQLite state under
 `audit/jobs/<job-id>/state.sqlite3`. Fetch `exe-manifest` to join the extraction
 outcomes back to source records.
+
+On Linux, the default LIEF address-space limit is 1,024 MiB per process. For a
+source that exceeded this limit, resume the same job with `--lief-memory-mib 2048`
+to use a 2 GiB limit. The runner retries failed sources before pending sources and
+records the configured limit in new per-source evidence. The inventory,
+selection, LIEF version, and extraction algorithm still have to match.
+
+### Merge and publish split EXE jobs
+
+Use the [shared EXE notebook](https://github.com/malrec-lab/malweave/tree/main/notebooks)
+for private Kaggle runs. The equivalent CLI uses `--part`, `--parts`,
+and `--inventory-sha256`, with a different job directory per part. Parts use
+round-robin selection in sorted source SHA-256 order. Their source sets are
+disjoint and their sizes differ by at most one.
+
+Use the same bundle, LIEF 0.15.1 and inventory digest for all parts.
+The split workers upload the derived EXE objects during processing and save
+SQLite evidence locally. The combined job publishes the full manifest. Resume
+a part with its original code, selection, and checkpoint.
+
+Download every completed notebook version and keep each job under
+`data/processed/audit/jobs/<job-id>/`. Pass all directories to the CLI
+with one `--job-dir` per part. Set `job1` through `job5` to your actual paths.
+
+```bash
+jobs=(--job-dir "$job1" --job-dir "$job2" --job-dir "$job3" --job-dir "$job4" --job-dir "$job5")
+uv run --locked malweave data dataset-storage exe-manifest \
+  --dataset "$dataset" --profile "$profile" "${jobs[@]}"
+```
+
+The command checks the pinned inventory and extractor, validates partition
+membership, and requires a terminal outcome for every source. Review
+`data/processed/audit/releases/<dataset>/manifest.csv` and the reported counts
+and checksum. Repeat the command with `--publish` to store each SQLite snapshot
+under `audit/jobs/<job-id>/state.sqlite3` and register the single
+`representations/exe/manifest.csv` in `dataset.json`. Use
+`dataset-storage verify` to check the registered manifest checksum.
 
 ## Save a completed audit on S3
 

@@ -1,4 +1,4 @@
-"""Run a dataset audit in one Kaggle session and save a portable SQLite checkpoint."""
+"""Run dataset preparation in one Kaggle session and save a portable SQLite checkpoint."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import subprocess
 import sys
 from threading import Event, Timer
 
+from malweave.data.dataset_inventory import select_inventory_part
 from malweave.data.dataset_specs import DATASET_SPECS, dataset_spec
 from malweave.data.dataset_storage import fetch_dataset
 from malweave.data.storage_io import digest
@@ -26,7 +27,7 @@ def audit_cli(action: str, job: Path, *options: str, workflow: str = "dataset-au
         "malweave",
         "data",
         workflow,
-        action,
+        *(() if workflow == "dataset-exe" else (action,)),
         "--job-dir",
         str(job),
         *options,
@@ -84,10 +85,51 @@ def run_cli(
 def write_packing_part(inventory: Path, target: Path, part: int, parts: int) -> None:
     """Select disjoint parts in sorted SHA-256 order, independent of CSV row order."""
     with inventory.open(newline="", encoding="utf-8-sig") as stream:
-        sources = sorted(row["sha256"] for row in csv.DictReader(stream))
-    if len(sources) < parts:
-        raise ValueError("Use at most one part per inventory source.")
-    target.write_text("\n".join(sources[part - 1 :: parts]) + "\n", encoding="utf-8")
+        sources = select_inventory_part(
+            (row["sha256"] for row in csv.DictReader(stream)), part, parts
+        )
+    target.write_text("\n".join(sources) + "\n", encoding="utf-8")
+
+
+def run_exe_session(args, job: Path, output: Path, database: Path) -> int:
+    from malweave.data.dataset_exe import summarize_dataset_exe
+
+    options = [
+        "--dataset",
+        args.dataset,
+        "--workers",
+        str(args.workers),
+        "--part",
+        str(args.part),
+        "--parts",
+        str(args.parts),
+    ]
+    if args.inventory_sha256:
+        options.extend(["--inventory-sha256", args.inventory_sha256])
+    if args.limit is not None:
+        options.extend(["--limit", str(args.limit)])
+    if database.exists():
+        options.append("--resume")
+    code, interrupted = run_cli(
+        job, output / "console.log", options, args.session_seconds, args.workflow
+    )
+    if not database.is_file():
+        raise RuntimeError(
+            "EXE extraction stopped before creating its SQLite state. See console.log."
+        )
+    checkpoint = output / "state.sqlite3"
+    copy_checkpoint(database, checkpoint)
+    summary = summarize_dataset_exe(output)
+    summary.update(process_exit_code=code, interrupted=interrupted)
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if (job / "manifest.csv").is_file():
+        shutil.copyfile(job / "manifest.csv", output / "manifest.csv")
+    print(
+        f"{args.dataset} EXE part {args.part}/{args.parts}: {summary['pending']} pending, "
+        f"{summary['errors']} errors. Checkpoint: {checkpoint}",
+        flush=True,
+    )
+    return 0 if interrupted and code == 130 else code
 
 
 def main() -> int:
@@ -96,13 +138,17 @@ def main() -> int:
     parser.add_argument("--dataset", choices=tuple(DATASET_SPECS), default="vera")
     parser.add_argument("--limit", type=int, help="Maximum sources attempted in full mode.")
     parser.add_argument(
-        "--workflow", choices=("dataset-audit", "dataset-die"), default="dataset-audit"
+        "--workflow",
+        choices=("dataset-audit", "dataset-die", "dataset-exe"),
+        default="dataset-audit",
     )
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--labels-csv", type=Path)
     parser.add_argument("--sha-list", type=Path)
-    parser.add_argument("--part", type=int, default=1, help="One-based DiE part number.")
-    parser.add_argument("--parts", type=int, default=1, help="Number of disjoint DiE parts.")
+    parser.add_argument("--part", type=int, default=1, help="One-based DiE or EXE part number.")
+    parser.add_argument(
+        "--parts", type=int, default=1, help="Number of disjoint DiE or EXE parts."
+    )
     parser.add_argument("--inventory-sha256", help="Published inventory digest for a split run.")
     parser.add_argument("--timeout-per-mode", type=int)
     parser.add_argument("--job", type=Path, required=True)
@@ -117,14 +163,25 @@ def main() -> int:
         parser.error("--limit requires full mode and a positive number of sources")
 
     packing = args.workflow == "dataset-die"
+    extraction = args.workflow == "dataset-exe"
     if packing and args.mode != "full":
         parser.error("dataset-die requires full mode. Use --sha-list for a subset.")
+    if extraction and (
+        args.mode != "full"
+        or args.inventory
+        or args.labels_csv
+        or args.sha_list
+        or args.timeout_per_mode is not None
+    ):
+        parser.error(
+            "dataset-exe uses full mode and the published inventory. Use --part or --limit."
+        )
     if not 1 <= args.part <= args.parts:
         parser.error("--part must be between 1 and --parts")
     if args.parts > 1 and (args.sha_list is not None or not args.inventory_sha256):
         parser.error("A split run needs --inventory-sha256 and cannot use --sha-list")
     packing_options = (args.sha_list, args.timeout_per_mode, args.inventory_sha256, args.parts > 1)
-    if not packing and any(packing_options):
+    if not (packing or extraction) and any(packing_options):
         parser.error("DiE selection and timeout options require the dataset-die workflow")
 
     job = args.job.resolve()
@@ -133,6 +190,13 @@ def main() -> int:
         parser.error("the live job and saved output must use different directories")
     job.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
+    database = job / "state.sqlite3"
+    if args.restore and not database.exists():
+        copy_checkpoint(args.restore, database)
+        print(f"Restored a previous {args.dataset} checkpoint.", flush=True)
+    if extraction:
+        return run_exe_session(args, job, output, database)
+
     inventory, labels = args.inventory, args.labels_csv
     artifacts = [] if inventory else ["inventory"]
     label_spec = dataset_spec(args.dataset).audit_labels
@@ -150,11 +214,6 @@ def main() -> int:
     if args.parts > 1:
         sha_list = output / "sha-list.txt"
         write_packing_part(inventory, sha_list, args.part, args.parts)
-    database = job / "state.sqlite3"
-    if args.restore and not database.exists():
-        copy_checkpoint(args.restore, database)
-        print(f"Restored a previous {args.dataset} audit checkpoint.", flush=True)
-
     options = [
         "--dataset",
         args.dataset,

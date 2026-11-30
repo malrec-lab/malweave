@@ -20,12 +20,13 @@ It does not train or run the full RanDS test. Follow the maintained
 [A guide](../docs/mkdocs/docs/workflows/lmlm-checkpoints.md#a-on-kaggle-intact-detector-and-test-only-evaluation)
 for bundle parameters, the separate test evaluator and recovery requirements.
 
-## Dataset audits
+## Dataset preparation
 
 | Workflow | Template |
 | --- | --- |
 | DiE 4.0.0 packing, 120 seconds per mode | [Shared packing notebook](08-mw-die-packing.ipynb) for `rands`, `vera`, `rawmal` and `assemblage`. |
 | Native/.NET | [VERA](04-mw-vera-audit-full.ipynb), [RanDS](05-mw-rands-audit.ipynb), [Assemblage](06-mw-assemblage-audit.ipynb), [RawMal-TF](07-mw-rawmal-audit.ipynb) |
+| EXE extraction, LIEF 0.15.1 | [Shared EXE notebook](09-mw-exe-extraction.ipynb) for all four datasets. |
 
 ### Prepare the source bundle
 
@@ -40,7 +41,8 @@ shasum -a 256 /tmp/malweave-audit-source.tar.gz
 ```
 
 Create a Kaggle secret with the JSON receipt below. Use `MALWEAVE_DIE_INPUTS` for
-packing and the secret name declared in the native/.NET template for that audit.
+packing, `MALWEAVE_EXE_INPUTS` for EXE extraction, or the secret name declared in
+the native/.NET template.
 Use the archive's integer byte count and lowercase SHA-256.
 
 ```json
@@ -112,3 +114,26 @@ export saved SQLite evidence. Resuming the scan also requires matching the job's
 checksummed runner and tools. A hard stop can occur before the SQLite backup is
 saved. See [save a completed audit on S3](../docs/mkdocs/docs/workflows/data-preparation.md#save-a-completed-audit-on-s3)
 for publishing the SQLite evidence from a reviewed job.
+
+### Run split EXE extraction
+
+Use the [shared EXE notebook](09-mw-exe-extraction.ipynb) with the source bundle
+receipt in `MALWEAVE_EXE_INPUTS`. Use private CPU notebooks with Internet enabled
+and AWS credentials in Kaggle Secrets. Notebook credentials need bundle and RAW
+read access, plus read and write access to the content-addressed EXE objects.
+The local publisher needs access to write the finished job evidence, manifest,
+and release receipt.
+
+For five VERA notebooks, use `DATASET="vera"`, `PARTS=5`, `WORKERS=16` and
+`LIMIT=None`. Pin `INVENTORY_SHA256` to `digests["inventory.csv"]` in
+`dataset.json`. Create five copies with `PART` set to `1` through `5` and use
+**Save Version → Save & Run All**. All copies use the same source bundle.
+The runner uploads EXE bytes during extraction and persists job outputs under
+`/kaggle/working/<job-id>/`. The live log reports accounted, pending, and failed
+sources. The controlled stop saves a portable SQLite checkpoint. To continue,
+set `RESUME_DB` from the exact output and keep the same part and inventory.
+
+Download `state.sqlite3`, `summary.json`, and `console.log` from every completed
+version into `data/processed/audit/jobs/<job-id>/`. Check that all parts have zero
+pending sources and zero unresolved errors before running
+[EXE manifest assembly and publication](../docs/mkdocs/docs/workflows/data-preparation.md#merge-and-publish-split-exe-jobs).

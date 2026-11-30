@@ -1,9 +1,9 @@
 """Download pinned RAW objects and extract EXE with the shared LIEF worker."""
 
 from base64 import b64encode
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass
 import gzip
 from hashlib import sha256
@@ -19,6 +19,8 @@ from typing import Any
 
 from malweave.data.s3_layout import EXE_PREFIX, sharded_key
 from malweave.data.storage_io import DataError, digest, durable_replace
+
+DEFAULT_LIEF_MEMORY_MIB = 1024
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,8 @@ def extract_source_exe(
     owner: str,
     source: RawSource,
     scratch: Path,
+    *,
+    lief_memory_mib: int = DEFAULT_LIEF_MEMORY_MIB,
 ) -> dict[str, Any]:
     """Download and parse one source in an isolated subprocess without executing it."""
     started = monotonic()
@@ -142,7 +146,7 @@ def extract_source_exe(
         "--report",
         str(report_path),
         "--memory-limit",
-        str(1024**3),
+        str(lief_memory_mib * 1024**2),
     ]
     result = subprocess.run(command, capture_output=True, timeout=120, check=False)
     if result.returncode or not report_path.is_file():
@@ -152,12 +156,15 @@ def extract_source_exe(
         command=command[:4] + ["<private scratch paths>"],
         stdout=result.stdout.decode("utf-8", errors="replace"),
         stderr=result.stderr.decode("utf-8", errors="replace"),
+        lief_memory_mib=lief_memory_mib,
         packing="not_checked",
         file_tool="not_run",
     )
     status = audit.get("status")
     if status == "deferred_resource":
-        raise DataError("LIEF exceeded its resource limit; source retained for retry.")
+        raise DataError(
+            f"LIEF exceeded its {lief_memory_mib} MiB limit; source retained for retry."
+        )
     if audit.get("input_sha256") != source.sha256:
         raise DataError("The LIEF report does not match the verified RAW input.")
     key = None
@@ -219,7 +226,7 @@ def read_extraction_counts(db: sqlite3.Connection) -> Counter[str]:
     return Counter(dict(db.execute("SELECT status,COUNT(*) FROM source GROUP BY status")))
 
 
-def run_extraction_batch(
+def run_extraction(
     client: Any,
     bucket: str,
     owner: str,
@@ -228,67 +235,91 @@ def run_extraction_batch(
     scratch: Path,
     *,
     workers: int,
-    run_started: float | None = None,
-    status_counts: Counter[str] | None = None,
-    executor: ThreadPoolExecutor | None = None,
+    scratch_reserve: int = 0,
+    lief_memory_mib: int = DEFAULT_LIEF_MEMORY_MIB,
 ) -> int:
-    """Store each outcome and return the number of retryable failures in this batch."""
+    """Keep workers supplied with sources within the scratch budget and commit each outcome."""
 
     def attempt(source: RawSource) -> tuple[RawSource, dict[str, Any] | Exception]:
         try:
-            return source, extract_source_exe(client, bucket, owner, source, scratch)
+            return source, extract_source_exe(
+                client, bucket, owner, source, scratch, lief_memory_mib=lief_memory_mib
+            )
         except Exception as error:  # noqa: BLE001 - record per-source transfer and parser failures.
             return source, error
 
-    counts = read_extraction_counts(db) if status_counts is None else status_counts
+    counts = read_extraction_counts(db)
     total = counts.total()
-    started = monotonic() if run_started is None else run_started
+    started = monotonic()
     failures = 0
-    pool_context = nullcontext(executor) if executor is not None else ThreadPoolExecutor(workers)
-    with pool_context as pool:
-        for source, outcome in pool.map(attempt, sources):
-            previous = db.execute(
-                "SELECT status FROM source WHERE sha256=?", (source.sha256,)
-            ).fetchone()[0]
-            if isinstance(outcome, Exception):
-                status = "error"
-                db.execute(
-                    "UPDATE source SET status=?,error=? WHERE sha256=?",
-                    (status, f"{type(outcome).__name__}: {outcome}", source.sha256),
-                )
-                failures += 1
-            else:
-                status = outcome["status"]
-                db.execute(
-                    "UPDATE source SET status=?,exe_key=?,exe_sha256=?,exe_bytes=?,"
-                    "audit=?,seconds=?,error=NULL WHERE sha256=?",
-                    (
-                        status,
-                        outcome["exe_key"],
-                        outcome["exe_sha256"],
-                        outcome["exe_bytes"],
-                        outcome["audit"],
-                        outcome["seconds"],
-                        source.sha256,
+    remaining = deque(sources)
+    active = {}
+    reserved = 0
+    with ThreadPoolExecutor(workers) as pool:
+        while active or (remaining and not failures):
+            while remaining and len(active) < workers and not failures:
+                cost = 3 * remaining[0].size
+                if shutil.disk_usage(scratch).free < scratch_reserve + reserved + cost:
+                    if active:
+                        break
+                    raise DataError("Insufficient scratch space for EXE staging and reserve.")
+                active[pool.submit(attempt, remaining.popleft())] = cost
+                reserved += cost
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                reserved -= active.pop(future)
+                source, outcome = future.result()
+                status = _record_outcome(db, scratch, source, outcome, counts)
+                failures += status == "error"
+                print(
+                    json.dumps(
+                        {
+                            "accounted": total - counts["pending"] - counts["error"],
+                            "total_sources": total,
+                            "converted": counts["success"],
+                            "pending": counts["pending"],
+                            "errors": counts["error"],
+                            "skipped_non_pe_header": counts["skipped_non_pe_header"],
+                            "elapsed_seconds": round(monotonic() - started, 1),
+                            "workers": workers,
+                            "lief_memory_mib": lief_memory_mib,
+                            "status": status,
+                        }
                     ),
+                    flush=True,
                 )
-            db.commit()
-            counts[previous] -= 1
-            counts[status] += 1
-            if status != "error":
-                shutil.rmtree(scratch / "staging" / source.sha256)
-            print(
-                json.dumps(
-                    {
-                        "accounted": total - counts["pending"] - counts["error"],
-                        "total_sources": total,
-                        "converted": counts["success"],
-                        "skipped_non_pe_header": counts["skipped_non_pe_header"],
-                        "elapsed_seconds": round(monotonic() - started, 1),
-                        "workers": workers,
-                        "status": status,
-                    }
-                ),
-                flush=True,
-            )
     return failures
+
+
+def _record_outcome(db, scratch, source, outcome, counts) -> str:
+    previous = db.execute("SELECT status FROM source WHERE sha256=?", (source.sha256,)).fetchone()[
+        0
+    ]
+    failed = isinstance(outcome, Exception)
+    if failed:
+        status = "error"
+        db.execute(
+            "UPDATE source SET status=?,error=? WHERE sha256=?",
+            (status, f"{type(outcome).__name__}: {outcome}", source.sha256),
+        )
+    else:
+        status = outcome["status"]
+        db.execute(
+            "UPDATE source SET status=?,exe_key=?,exe_sha256=?,exe_bytes=?,"
+            "audit=?,seconds=?,error=NULL WHERE sha256=?",
+            (
+                status,
+                outcome["exe_key"],
+                outcome["exe_sha256"],
+                outcome["exe_bytes"],
+                outcome["audit"],
+                outcome["seconds"],
+                source.sha256,
+            ),
+        )
+    db.commit()
+    counts[previous] -= 1
+    counts[status] += 1
+    if not failed:
+        shutil.rmtree(scratch / "staging" / source.sha256)
+    return status

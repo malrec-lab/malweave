@@ -85,6 +85,7 @@ def _parser() -> argparse.ArgumentParser:
     from malweave.data.dataset_specs import DATASET_SPECS
     from malweave.data.dataset_storage import AUDIT_TABLES, artifact_names
     from malweave.data.die_tools import DIE_TIMEOUT_PER_MODE_SECONDS, FILE_TIMEOUT_SECONDS
+    from malweave.data.exe_extraction import DEFAULT_LIEF_MEMORY_MIB
     from malweave.data.rands_raw_import import add_parser as add_rands_import_parser
 
     add_rands_import_parser(data_commands)
@@ -97,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
         ("fetch", "Stage approved tables under the shared local input directory."),
         ("publish-audit", "Publish a completed audit SQLite database under its job ID."),
         ("audit-table", "Build and optionally publish a full-dataset audit CSV."),
+        ("exe-manifest", "Build and optionally publish the manifest from complete EXE parts."),
     ):
         command = storage_actions.add_parser(action, help=help_text)
         command.add_argument("--dataset", choices=tuple(DATASET_SPECS), required=True)
@@ -108,11 +110,12 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--output-dir", type=Path)
         if action == "publish-audit":
             command.add_argument("--job-dir", type=Path, required=True)
-        if action == "audit-table":
-            command.add_argument("--audit", choices=tuple(AUDIT_TABLES), required=True)
+        if action in {"audit-table", "exe-manifest"}:
             command.add_argument("--job-dir", type=Path, action="append", required=True)
             command.add_argument("--output-dir", type=Path)
             command.add_argument("--publish", action="store_true")
+        if action == "audit-table":
+            command.add_argument("--audit", choices=tuple(AUDIT_TABLES), required=True)
     shared_exe = data_commands.add_parser(
         "dataset-exe", help="Extract the shared EXE representation from a canonical RAW inventory."
     )
@@ -120,8 +123,19 @@ def _parser() -> argparse.ArgumentParser:
     shared_exe.add_argument("--job-dir", type=Path, required=True)
     shared_exe.add_argument("--profile", help="AWS profile for S3 access.")
     shared_exe.add_argument("--workers", type=int, default=16)
+    shared_exe.add_argument(
+        "--lief-memory-mib",
+        type=int,
+        default=DEFAULT_LIEF_MEMORY_MIB,
+        help=f"Linux address-space limit per LIEF process (default {DEFAULT_LIEF_MEMORY_MIB} MiB).",
+    )
     shared_exe.add_argument("--limit", type=int)
     shared_exe.add_argument("--resume", action="store_true")
+    shared_exe.add_argument("--part", type=int, default=1, help="One-based EXE part number.")
+    shared_exe.add_argument("--parts", type=int, default=1, help="Number of disjoint EXE parts.")
+    shared_exe.add_argument(
+        "--inventory-sha256", help="Published inventory digest for a split run."
+    )
     vera_labels = data_commands.add_parser(
         "vera-labels", help="Verify and publish VERA source states from the original ZIP."
     )
@@ -720,6 +734,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             elif args.action == "publish-audit":
                 result = publish_audit_job(args.dataset, args.job_dir, profile=args.profile)
+            elif args.action == "exe-manifest":
+                from malweave.data.dataset_exe import build_exe_manifest
+
+                result = build_exe_manifest(
+                    args.dataset,
+                    args.job_dir,
+                    output_dir=args.output_dir,
+                    profile=args.profile,
+                    publish=args.publish,
+                )
             else:
                 from malweave.data.audit_release import build_audit_table
 
@@ -773,6 +797,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workers=args.workers,
                 limit=args.limit,
                 resume=args.resume,
+                part=args.part,
+                parts=args.parts,
+                inventory_sha256=args.inventory_sha256,
+                lief_memory_mib=args.lief_memory_mib,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
