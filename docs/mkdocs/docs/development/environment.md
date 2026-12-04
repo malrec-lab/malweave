@@ -16,6 +16,14 @@ make check
 `make check` checks the lock, Ruff lint and formatting, pytest and the strict
 MkDocs build. Use `make docs-serve` for a local preview.
 
+## Executable similarity tools
+
+Install the locked similarity dependencies with `uv sync --locked --group
+similarity`. This group pins py-TLSH 5.0.0. Build the shared `libfuzzy` library
+from the upstream ssdeep 2.14.1 release and pass its path with `--libfuzzy`.
+The near-copy workers record the TLSH version and library SHA-256 in their
+private run evidence.
+
 ## Dataset S3 configuration
 
 Set `AWS_DEFAULT_REGION=ap-southeast-1` and `MALWEAVE_S3_ACCOUNT_ID` to the
