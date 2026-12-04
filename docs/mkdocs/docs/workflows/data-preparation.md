@@ -175,6 +175,73 @@ under `audit/jobs/<job-id>/state.sqlite3` and register the single
 `representations/exe/manifest.csv` in `dataset.json`. Use
 `dataset-storage verify` to check the registered manifest checksum.
 
+### Pilot executable near-copy grouping
+
+Run E1.2 on a small, predefined reference pool after reviewing the EXE
+manifest and applying the study's eligibility rules. Keep calibration and
+verification pools separate by base binary. Prepare a private text file of
+eligible source SHA-256s (one per line), local EXE objects at their canonical
+paths, and the matching completed SQLite checkpoints. Use the upstream
+ssdeep 2.14.1 `libfuzzy` shared library (`.so` on Linux, `.dylib` on macOS).
+
+```bash
+uv run --locked --group similarity python -m malweave.data.near_copy_pilot \
+  --sources "$sources" --exe-root "$exe_root" --exe-state "$checkpoint" \
+  --libfuzzy "$libfuzzy" --output-dir "$job" \
+  --exe-tlsh "$t_exe" --section-tlsh "$t_sec" --ssdeep "$s" \
+  --min-section-bytes "$m"
+```
+
+Repeat `--exe-state` for disjoint completed parts. The pilot reads section
+boundaries from LIEF evidence and checks them against the verified EXE
+stream. It reports TLSH candidate hits for both branches, one-to-one section
+matches, matched bytes and both coverage denominators, independent EXE
+SHA-256 edges, components and bridges in `e12-pilot.json`. The fuzzy coverage
+gate is fixed at 80% per PE. Source failures are recorded and cause a nonzero
+exit; a report with missing evidence does not freeze groups.
+
+This exact all-pairs scan is a reference for small pools. Review candidate
+recall, false merges, digest failures and bridges on independent evidence
+before locking thresholds or using an indexed search on the full cohort.
+Keep the source list, checkpoints and reports private.
+
+### Run the VERA near-copy scan on Kaggle
+
+Prepare a private scan plan from the frozen cohort, its pinned release
+manifests, and completed EXE checkpoints. The plan carries the selected LIEF
+evidence, so workers fetch EXE representations without reopening RAW PEs.
+
+```bash
+uv run --locked python scripts/prepare-near-copy-plan.py \
+  --freeze "$freeze" --releases "$release_root" --jobs "$exe_jobs" \
+  --output "$private_plan"
+```
+
+Use `notebooks/11-mw-vera-near-copy.ipynb` as a private CPU notebook with
+Internet enabled. Supply a private, checksum-pinned S3 bundle with `repo/`
+(including the scan code and lockfile), `plan.sqlite3`, and the upstream
+ssdeep 2.14.1 `ssdeep.tar.gz`. Attach its receipt as
+`MALWEAVE_NEAR_COPY_INPUTS` and use the AWS Kaggle Secrets described in the
+notebook. Use a separate run directory for each threshold configuration.
+
+The worker keeps exact EXE groups, scans distinct executable section layouts,
+and skips fuzzy pairs that cannot reach 80% coverage on both sides even with
+a perfect match. Candidate counts describe the size-feasible comparisons
+over those layouts. In `state.sqlite3`, the worker retains accepted pair
+evidence, failures, and completed scan rows together. Reuse the same plan,
+code, tools, and thresholds and set `RESUME_DB` to a prior private checkpoint
+to continue. Review `coverage.json`, `summary.json`, and the private component
+and bridge reports. Groups remain provisional pending independent E1.2
+verification.
+
+For the leakage-focused grouping experiment, set `STREAM_SSDEEP_OR = True`
+in the notebook. A size-feasible pair becomes an edge if either TLSH branch
+passes or the whole EXE stream reaches the ssdeep threshold. This experiment
+skips section confirmation: the 80% size ratio is a feasibility filter and
+does not measure matching bytes. The checkpoint records which signals support
+each edge. Use a fresh checkpoint and review newly merged groups, label mixes,
+and fold balance before adopting the grouping rule.
+
 ## Save a completed audit on S3
 
 ```bash

@@ -175,7 +175,11 @@ def publish_raw_release(
     from botocore.exceptions import ClientError
 
     spec = dataset_spec(dataset)
-    if raw_sources != spec.raw_sources or raw_bytes < 1:
+    if (
+        raw_sources < 1
+        or (spec.raw_sources is not None and raw_sources != spec.raw_sources)
+        or raw_bytes < 1
+    ):
         raise DataError(f"RAW source counts differ from the registered {dataset} release.")
     if metadata.keys() - set(dict(spec.artifacts).values()):
         raise DataError("The RAW release contains unregistered metadata.")

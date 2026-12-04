@@ -11,6 +11,11 @@ bucket owner's account ID and an AWS profile in the
 | RawMal-TF | `rawmal` | `malweave-rawmal-tf-<account-id>` |
 | Assemblage | `assemblage` | `malweave-assemblage-<account-id>` |
 
+The VERA near-copy worker also recognizes `binary-30k` and `winbindex` as
+study inputs, using the respective `malweave-binary-30k-<account-id>` and
+`malweave-winbindex-<account-id>` private buckets. The scan plan pins their
+EXE manifests alongside the other inputs.
+
 ## Release and artifact paths
 
 `dataset.json` is the release receipt. At `raw-verified`, it pins the RAW

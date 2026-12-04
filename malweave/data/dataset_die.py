@@ -70,7 +70,7 @@ def _load_inventory(
 ) -> list[dict]:
     rows, _ = load_sources_csv(dataset, inventory)
     spec = dataset_spec(dataset)
-    if len(rows) != spec.raw_sources:
+    if spec.raw_sources is not None and len(rows) != spec.raw_sources:
         raise DataError(f"Expected {spec.raw_sources} sources in {dataset}; found {len(rows)}.")
     if labels_csv is not None:
         if spec.audit_labels is None:

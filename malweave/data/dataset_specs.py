@@ -27,7 +27,7 @@ class DatasetSpec:
     """Release properties that do not belong in the shared processing logic."""
 
     bucket_slug: str
-    raw_sources: int
+    raw_sources: int | None
     artifacts: tuple[tuple[str, str], ...] = ()
     audit_labels: AuditLabels | None = None
     excluded_non_pe: int = 0
@@ -57,6 +57,15 @@ DATASET_SPECS = {
         excluded_non_pe=110017,
     ),
     "assemblage": DatasetSpec("assemblage", 86593),
+    "binary-30k": DatasetSpec("binary-30k", None),
+    "winbindex": DatasetSpec(
+        "winbindex",
+        None,
+        artifacts=(
+            ("winbindex-cohort", "metadata/cohort.csv"),
+            ("winbindex-acquisition", "metadata/acquisition.json"),
+        ),
+    ),
 }
 
 

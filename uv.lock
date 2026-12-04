@@ -423,6 +423,14 @@ gpu = [
 lint = [
     { name = "ruff" },
 ]
+similarity = [
+    { name = "networkx", version = "3.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "py-tlsh" },
+    { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
 test = [
     { name = "pytest" },
 ]
@@ -475,6 +483,11 @@ gpu = [
     { name = "transformers", specifier = ">=4.46,<4.48" },
 ]
 lint = [{ name = "ruff", specifier = ">=0.8,<1" }]
+similarity = [
+    { name = "networkx", specifier = ">=3.4,<4" },
+    { name = "py-tlsh", specifier = "==5.0.0" },
+    { name = "scipy", specifier = ">=1.15,<2" },
+]
 test = [{ name = "pytest", specifier = ">=8.0,<9" }]
 train = [
     { name = "boto3", specifier = ">=1.35,<2" },
@@ -950,6 +963,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/f9/e2/3e91f31a7d2b083fe
 wheels = [
     { url = "https://files.pythonhosted.org/packages/54/20/4d324d65cc6d9205fabedc306948156824eb9f0ee1633355a8f7ec5c66bf/pluggy-1.6.0-py3-none-any.whl", hash = "sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746", size = 20538, upload-time = "2025-05-15T12:30:06.134Z" },
 ]
+
+[[package]]
+name = "py-tlsh"
+version = "5.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d4/fb/a1aceafcf0c5196f1cb558319dca5231190f248f27fbec2e4033276db77f/py_tlsh-5.0.0.tar.gz", hash = "sha256:a21cb75eb49e9d9237c8c39d2fb310a5c976b3abc6c35c2e405e16c089abad1b", size = 49020, upload-time = "2026-05-08T04:31:47.377Z" }
 
 [[package]]
 name = "pygments"
