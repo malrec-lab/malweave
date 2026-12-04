@@ -1,392 +1,346 @@
 # Data preparation
 
-The shared PE audits cover RanDS, VERA, RawMal-TF and Assemblage. The
-[S3 layout](../datasets/s3-layout.md) defines the shared object keys, schemas and
-dataset-specific evidence.
-
-The audit and extraction artifacts support building the current study's cohort. The
-final cohort and split belong to the [study design](research-protocol.md).
+The [official MalWeave datasets](../datasets/index.md) share one workflow for
+staging their inventories, auditing RAW PEs and extracting EXE bytes. Run the
+commands from the repository root. Configure the
+[private AWS profile and environment](../development/environment.md#dataset-s3-configuration)
+first and use the [artifact names and job IDs](../datasets/s3-layout.md#naming-conventions)
+throughout the run.
 
 ## Download a published inventory
 
-Set up the AWS profile and private `.env` once using the
-[environment guide](../development/environment.md#dataset-s3-configuration).
-From the repository root, select `rands`, `vera`, `rawmal` or `assemblage`.
-
 ```bash
-dataset=rands
-uv run --locked malweave data dataset-storage verify --dataset "$dataset" --profile malweave-worker
-uv run --locked malweave data dataset-storage fetch --dataset "$dataset" --profile malweave-worker
+profile=malweave-worker
+dataset=vera
+uv run --locked malweave data dataset-storage verify --dataset "$dataset" --profile "$profile"
+uv run --locked malweave data dataset-storage fetch --dataset "$dataset" --profile "$profile"
 ```
 
-`verify` checks the published checksum of each main table and the evidence listed
-in the release receipt. `fetch` verifies the downloaded inventory against that
-receipt and saves both files under `data/interim/s3/<dataset>/`. It reuses a
-verified local copy on a repeat run. Kaggle calls the same fetch code.
+Set `dataset` to `rands`, `vera`, `rawmal` or `assemblage`. `verify` checks
+artifact checksums against `dataset.json`. `fetch` stages the receipt and
+inventory under `data/interim/<dataset>/`. Request additional artifacts with
+repeatable `--artifact` flags. Add `--artifact inventory` when fetching
+metadata together with the inventory. Use `--output-dir` to stage on a private
+volume.
 
-To stage other tables, repeat `--artifact` with `inventory`, `exe-manifest`,
-`packing` or `native-dotnet`. RanDS also accepts `rands-benign` and
-`rands-ransomware`. For RawMal-TF packing, add
-`--artifact inventory --artifact rawmal-labels`. Files retain their S3-relative
-paths below the local dataset directory. Use `--output-dir` to stage them on a
-different private volume.
+| Dataset | Metadata artifact IDs |
+| --- | --- |
+| RanDS | `rands-benign`, `rands-ransomware` |
+| VERA | `vera-occurrences`, `vera-classification` |
+| RawMal-TF | `rawmal-labels` |
+
+Use `--artifact exe-manifest`, `--artifact packing` or `--artifact native-dotnet`
+for a derived table registered in the receipt.
+
+### Stage RanDS
+
+```bash
+uv run --locked malweave data dataset-storage fetch --dataset rands --profile "$profile" \
+  --artifact inventory --artifact rands-benign --artifact rands-ransomware
+```
+
+The staged inventory and receipt are under `data/interim/rands/`. The source
+CSV files are `metadata/Benign.csv` and `metadata/Ransomware.csv` relative to
+that directory.
 
 ## Native/.NET dataset audit
 
-The audit reads `data/interim/s3/<dataset>/inventory.csv` by default. Each row
-supplies a source SHA-256, S3 key, size and ETag. Both `dataset-audit` and
-`dataset-die` accept `--inventory PATH` for a copy stored elsewhere. Use a fresh
-job directory when changing inventory. The job pins inventory and audit settings.
-
-```text
-Start 16 workers by default, each handling one file at a time.
-For each source:
-  Stream the entire pinned PE to a private temporary file and verify its size and SHA-256.
-  Read the PE header with pefile and record Machine and OptionalHeader.Magic.
-  Incomplete data directories or section table -> unknown with a reason.
-  Complete header, CLR entry undeclared or both RVA and size zero -> native.
-  Exactly one CLR field is zero -> unknown (inconsistent_clr_directory).
-  Nonzero CLR RVA and size -> use dnfile on the same local file.
-    Readable CLR header, metadata root and tables stream -> dotnet.
-    Recognized malformed CLR structure                  -> dotnet_invalid.
-    Other parser errors                                -> unknown with a reason.
-  Close and remove the local copy. Save the result and evidence in SQLite.
-  Take the next source.
-```
-
-A transport error is recorded per source and can be retried. An ETag or SHA-256
-mismatch requires an inventory review. The full-file method has no 64 MiB limit
-and can transfer the entire selected inventory. It never needs more than one
-temporary source file per active worker. A resumed run cleans up its own
-temporary files left by a hard stop.
-
-The `native-dotnet` audit records the declared and parsed
-directory and section counts, and saves the CLR RVA and size when the entry can
-be read. Missing data directories or section records detected by these checks
-have separate reason codes. A header rejected by pefile receives
-`unknown(invalid_pe_header)`.
-
-The runtime label and architecture fields describe separate checks. For example,
-an AMD64 PE32+ can be labeled `native`. Research cohort selection later applies
-the independent `I386` (`0x014C`) plus `PE32` (`0x010B`) rule and joins packing and
-extraction evidence. The managed predicate requires dnfile to expose the CLR header,
-metadata root and tables stream. SQLite retains raw CLR flags and parser warnings.
-
-### Run, inspect and export one dataset
-
-Run from the MalWeave repository with `boto3` available and a private inventory for the
-chosen dataset. The example uses a fresh job name. Keep the job path and inventory
-fixed when resuming it. For the completed exports, see the [artifact map](../datasets/s3-layout.md).
-
 ```bash
-job=data/processed/audit/jobs/rands-native-check
-uv run --locked malweave data dataset-audit run --dataset rands \
-  --job-dir "$job" --profile malweave-worker
+job="data/processed/audit/jobs/${dataset}-native-full"
+uv run --locked malweave data dataset-audit run --dataset "$dataset" \
+  --job-dir "$job" --profile "$profile" --workers 16
 uv run --locked malweave data dataset-audit status --job-dir "$job"
 uv run --locked malweave data dataset-audit export --job-dir "$job"
 ```
 
-Use `--workers` to override the default of 16 and `--limit 1000` to cap one
-invocation at 1,000 sources. Use `--retry-errors` to retry recorded transport
-failures. Status reports `awaiting`, `finalized`, `retryable_errors` and
-`version_mismatches` for the job. `current_run` reports the latest invocation's
-progress and download bytes. An `unknown` or `dotnet_invalid` verdict can be finalized.
-Transport and identity failures remain unresolved and prevent export. The 12-column CSV separates
-the inventory's `source_label` from the audit's runtime `label` and includes
-machine, optional-header magic, CLR presence, status and reason. Keep SQLite for
-the detailed evidence and resume.
+Each worker downloads one complete original PE, checks its ETag, byte size and
+SHA-256, and removes the temporary PE after assessment. SQLite records the
+verdict and its evidence before the worker takes another source.
 
-The pilot is deterministic for a published inventory. Its strata use only fields
-in that inventory. Generate a source list and pass it as `--sha-list`:
+The audit reads `Machine`, `OptionalHeader.Magic`, the directory and section
+tables, and the CLR directory. A complete header with no declared CLR entry or
+with zero CLR RVA and size is `native`. With a populated CLR directory, dnfile
+checks the CLR header, metadata root and tables stream. Readable metadata gives
+`dotnet`. Recognized malformed CLR metadata gives `dotnet_invalid`. Incomplete
+headers, inconsistent CLR fields and other parser failures give `unknown` with
+a reason. Runtime and architecture are independent. An x86-32 cohort can require
+`Machine == I386 (0x014C)` and `OptionalHeader.Magic == PE32 (0x010B)` separately.
 
-```bash
-uv run --locked python scripts/pilot_sample.py --dataset rands --limit 250 \
-  --output data/processed/audit/jobs/rands-new-pilot/sha-list.txt
-uv run --locked malweave data dataset-audit run --dataset rands \
-  --profile malweave-worker --job-dir data/processed/audit/jobs/rands-new-pilot \
-  --sha-list data/processed/audit/jobs/rands-new-pilot/sha-list.txt
-```
+The 12-column `native-dotnet.csv` includes the source label, runtime label,
+architecture fields, CLR presence, status and reason. SQLite retains detailed
+header checks, CLR flags and parser evidence. Use `report` for aggregate results.
+`--retry-errors` retries recorded transfer failures. Resolve identity mismatches
+against the published inventory. Unresolved transfer or identity failures block
+export.
 
 ## Shared DiE packing audit
 
-`dataset-die` supports `rands`, `vera`, `rawmal` and `assemblage`. The packing standard
-is DiE **3.21**. The Linux x86-64 setup below installs the pinned portable build.
-For a custom install, supply `--die-command` and check the version in `tools.json`.
-The CLI falls back to `diec` in `PATH` when the portable build is absent.
-The published inventory uses `representations/raw/` and the source digest shard
-for every row. Fetch the VERA inventory before running the example below.
-
-On a new job, the runner validates the inventory, then checks the selected keys, sizes
-and ETags against S3. Each of 16 workers by default downloads and verifies one original
-PE, runs `file` and the three DiE modes sequentially, and removes its temporary PE.
-A SQLite commit preserves each attempt, including tool output and errors.
-
 ```bash
 uv run --locked --no-default-groups malweave data die-setup
-job=data/processed/audit/jobs/vera-die-check
-uv run --locked malweave data dataset-die run --dataset vera \
-  --job-dir "$job" --profile malweave-worker --workers 16 --timeout-per-mode 10
+job="data/processed/audit/jobs/${dataset}-die-full"
+mkdir -p "$job"
+set -o pipefail
+uv run --locked malweave data dataset-die run --dataset "$dataset" \
+  --job-dir "$job" --profile "$profile" --workers 16 --timeout-per-mode 120 \
+  2>&1 | tee -a "$job/console.log"
 uv run --locked malweave data dataset-die status --job-dir "$job"
 uv run --locked malweave data dataset-die export --job-dir "$job"
 ```
 
-For RawMal-TF type/family coverage, pass `--labels-csv` with a local copy of
-`data/interim/s3/rawmal/metadata/labels/rawmal-task-labels.csv`
-staged by `dataset-storage fetch`.
-`--limit` caps attempts per invocation. `--sha-list` defines a subset job. Reuse the
-same job directory for resume with the same source set, tool and timeout. The
-historical full passes for RanDS, VERA and RawMal-TF used **10 seconds per DiE mode**
-with selected reruns at **90 seconds**. Assemblage used 90 seconds for all five parts.
-Changing the timeout requires a new job directory. Use `--retry-errors` to retry
-DiE downloads that failed in the same job. SQLite retains earlier failed attempts.
-Resolve a source hash or ETag mismatch against the published release.
+The runner checks the published inventory before scanning. Each worker verifies
+one original PE and runs `file` with a 10-second timeout. It then runs DiE 4.0.0
+in `recursive`, `deep` and `heuristic` mode with **120 seconds for each mode**.
+The job records scanner and rule digests, the mode outputs and errors, and
+per-source outcomes in SQLite. See the
+[packing tool versions](../development/environment.md#packing-tool-versions)
+for the installed DiE bundle and reference `file` executable.
 
-DiE records `obfuscated` if any mode finds a matching detection. `not_detected` requires
-three successful negative reports. With missing or invalid mode evidence and no positive
-match, the verdict is `unknown`. The 11-column export includes all attempted outcomes
-when the job has no pending sources. See the [artifact map](../datasets/s3-layout.md) for
-the joined local results and per-job evidence.
+`obfuscated` means a valid mode report contains a matching detection.
+`not_detected` requires three successful negative reports. A source with no
+matching detection and incomplete mode evidence is `unknown`. Export writes
+an 11-column `packing.csv` once all selected sources have an outcome. Add
+`--retry-errors` to retry transport failures. For RawMal-TF, pass
+`--labels-csv data/interim/rawmal/metadata/labels/rawmal-task-labels.csv` after
+fetching `rawmal-labels`.
+
+### Select sources and resume
+
+Both audits accept `--limit` to cap attempts per invocation and `--sha-list` for
+a fixed source subset. `scripts/pilot_sample.py` can generate a deterministic
+subset from the inventory. Reuse the job directory to continue with the same
+inventory, subset and settings. Use a distinct job ID when the input or scan
+contract changes. Use the [shared DiE notebook and output guide](https://github.com/malrec-lab/malweave/tree/main/notebooks)
+for any of the four datasets on Kaggle. The notebook invokes `dataset-die` and
+uses the same `state.sqlite3` and 11-column `packing.csv` as the local CLI.
+A split run pins the inventory SHA-256 and keeps a separate job directory for
+each `sha-list.txt`. Compare `tools.json` when moving a checkpoint between
+workers. Resuming requires the same source selection, runner, `file` and DiE
+binaries, rules and timeouts.
+
+## Shared S3 EXE extraction
+
+```bash
+job="data/processed/audit/jobs/${dataset}-exe-full"
+uv run --locked malweave data dataset-exe --dataset "$dataset" --job-dir "$job" \
+  --profile "$profile" --workers 16
+```
+
+Each worker verifies the original PE and passes it to an isolated LIEF process.
+The extractor concatenates sections marked executable or code in section-table
+order, clipping byte ranges to the file end or the next section. SQLite records
+per-source outcomes and structured LIEF evidence. Identical EXE bytes share an
+S3 object keyed by EXE SHA-256. The runner reserves 5 GiB of free disk in addition
+to its active staging needs and starts a new source as a worker becomes free.
+
+Use `--limit` for a bounded run and `--resume` with the same job directory to
+continue. At completion the runner writes and registers
+`representations/exe/manifest.csv` and publishes the SQLite state under
+`audit/jobs/<job-id>/state.sqlite3`. Fetch `exe-manifest` to join the extraction
+outcomes back to source records.
+
+On Linux, the default LIEF address-space limit is 1,024 MiB per process. For a
+source that exceeded this limit, resume the same job with `--lief-memory-mib 2048`
+to use a 2 GiB limit. The runner retries failed sources before pending sources and
+records the configured limit in new per-source evidence. The inventory,
+selection, LIEF version, and extraction algorithm still have to match.
+
+### Merge and publish split EXE jobs
+
+Use the [shared EXE notebook](https://github.com/malrec-lab/malweave/tree/main/notebooks)
+for private Kaggle runs. The equivalent CLI uses `--part`, `--parts`,
+and `--inventory-sha256`, with a different job directory per part. Parts use
+round-robin selection in sorted source SHA-256 order. Their source sets are
+disjoint and their sizes differ by at most one.
+
+Use the same bundle, LIEF 0.15.1 and inventory digest for all parts.
+The split workers upload the derived EXE objects during processing and save
+SQLite evidence locally. The combined job publishes the full manifest. Resume
+a part with its original code, selection, and checkpoint.
+
+Download every completed notebook version and keep each job under
+`data/processed/audit/jobs/<job-id>/`. Pass all directories to the CLI
+with one `--job-dir` per part. Set `job1` through `job5` to your actual paths.
+
+```bash
+jobs=(--job-dir "$job1" --job-dir "$job2" --job-dir "$job3" --job-dir "$job4" --job-dir "$job5")
+uv run --locked malweave data dataset-storage exe-manifest \
+  --dataset "$dataset" --profile "$profile" "${jobs[@]}"
+```
+
+The command checks the pinned inventory and extractor, validates partition
+membership, and requires a terminal outcome for every source. Review
+`data/processed/audit/releases/<dataset>/manifest.csv` and the reported counts
+and checksum. Repeat the command with `--publish` to store each SQLite snapshot
+under `audit/jobs/<job-id>/state.sqlite3` and register the single
+`representations/exe/manifest.csv` in `dataset.json`. Use
+`dataset-storage verify` to check the registered manifest checksum.
+
+### Pilot executable near-copy grouping
+
+Run E1.2 on a small, predefined reference pool after reviewing the EXE
+manifest and applying the study's eligibility rules. Keep calibration and
+verification pools separate by base binary. Prepare a private text file of
+eligible source SHA-256s (one per line), local EXE objects at their canonical
+paths, and the matching completed SQLite checkpoints. Use the upstream
+ssdeep 2.14.1 `libfuzzy` shared library (`.so` on Linux, `.dylib` on macOS).
+
+```bash
+uv run --locked --group similarity python -m malweave.data.near_copy_pilot \
+  --sources "$sources" --exe-root "$exe_root" --exe-state "$checkpoint" \
+  --libfuzzy "$libfuzzy" --output-dir "$job" \
+  --exe-tlsh "$t_exe" --section-tlsh "$t_sec" --ssdeep "$s" \
+  --min-section-bytes "$m"
+```
+
+Repeat `--exe-state` for disjoint completed parts. The pilot reads section
+boundaries from LIEF evidence and checks them against the verified EXE
+stream. It reports TLSH candidate hits for both branches, one-to-one section
+matches, matched bytes and both coverage denominators, independent EXE
+SHA-256 edges, components and bridges in `e12-pilot.json`. The fuzzy coverage
+gate is fixed at 80% per PE. Source failures are recorded and cause a nonzero
+exit; a report with missing evidence does not freeze groups.
+
+This exact all-pairs scan is a reference for small pools. Review candidate
+recall, false merges, digest failures and bridges on independent evidence
+before locking thresholds or using an indexed search on the full cohort.
+Keep the source list, checkpoints and reports private.
+
+### Run the VERA near-copy scan on Kaggle
+
+Prepare a private scan plan from the frozen cohort, its pinned release
+manifests, and completed EXE checkpoints. The plan carries the selected LIEF
+evidence, so workers fetch EXE representations without reopening RAW PEs.
+
+```bash
+uv run --locked python scripts/prepare-near-copy-plan.py \
+  --freeze "$freeze" --releases "$release_root" --jobs "$exe_jobs" \
+  --output "$private_plan"
+```
+
+Use `notebooks/11-mw-vera-near-copy.ipynb` as a private CPU notebook with
+Internet enabled. Supply a private, checksum-pinned S3 bundle with `repo/`
+(including the scan code and lockfile), `plan.sqlite3`, and the upstream
+ssdeep 2.14.1 `ssdeep.tar.gz`. Attach its receipt as
+`MALWEAVE_NEAR_COPY_INPUTS` and use the AWS Kaggle Secrets described in the
+notebook. Use a separate run directory for each threshold configuration.
+
+The worker keeps exact EXE groups, scans distinct executable section layouts,
+and skips fuzzy pairs that cannot reach 80% coverage on both sides even with
+a perfect match. Candidate counts describe the size-feasible comparisons
+over those layouts. In `state.sqlite3`, the worker retains accepted pair
+evidence, failures, and completed scan rows together. Reuse the same plan,
+code, tools, and thresholds and set `RESUME_DB` to a prior private checkpoint
+to continue. Review `coverage.json`, `summary.json`, and the private component
+and bridge reports. Groups remain provisional pending independent E1.2
+verification.
+
+For the leakage-focused grouping experiment, set `STREAM_SSDEEP_OR = True`
+in the notebook. A size-feasible pair becomes an edge if either TLSH branch
+passes or the whole EXE stream reaches the ssdeep threshold. This experiment
+skips section confirmation: the 80% size ratio is a feasibility filter and
+does not measure matching bytes. The checkpoint records which signals support
+each edge. Use a fresh checkpoint and review newly merged groups, label mixes,
+and fold balance before adopting the grouping rule.
 
 ## Save a completed audit on S3
 
-Choose a unique ID using the [S3 naming conventions](../datasets/s3-layout.md#naming-conventions),
-such as `vera-die-review-01`. Its local directory
-under `data/processed/audit/jobs/` contains `state.sqlite3` and the CSV exported
-as `packing.csv` or `native-dotnet.csv`. Resume the same job with the same
-inventory, selection and tool settings. A changed setting gets a new job ID.
-
-After reviewing a completed run, use a profile with write access to
-`audit/jobs/` to store its SQLite evidence in the matching dataset bucket.
-
 ```bash
-uv run --locked malweave data dataset-storage publish-audit --dataset vera \
-  --job-dir "$job" --profile malweave-worker
+uv run --locked malweave data dataset-storage publish-audit --dataset "$dataset" \
+  --job-dir "$job" --profile "$profile"
 ```
 
-This checks the job's dataset and source identities against the published inventory,
-then backs up SQLite using `audit/jobs/<job-id>/state.sqlite3`. For DiE, tool errors
-remain evidence, but unresolved download or identity errors block publication.
-Packing evidence published by this command uses DiE 3.21. Retrying with the same
-evidence reuses the object. A job ID with different evidence fails. The release's
-top-level audit CSVs are the reviewed exports recorded in `dataset.json`.
+Use the job directory for the completed native/.NET or DiE audit. The command
+verifies source identities against the release, then publishes a consistent
+SQLite snapshot to `audit/jobs/<job-id>/state.sqlite3`. DiE publication requires
+version 4.0.0 and a 120-second timeout per mode. Unresolved transport and
+identity failures block publication. Repeating publication with the same job
+ID and evidence reuses the object.
 
-Notebook outputs use the same file names. Download the output into a local job
-directory named for the dataset and run, then use the same publication command.
-A complete SQLite job also allows local report or CSV regeneration. Fetch the
-reviewed release CSV to reproduce an earlier combined export, including any historical
-evidence gaps documented in the [S3 layout](../datasets/s3-layout.md#local-audit-inputs-and-evidence).
+### Build and publish the dataset audit table
 
-## Streaming RanDS DiE assessment
-
-This earlier RanDS-specific command produces the SQLite evidence used by
-`rands-ghidra`. Use `dataset-die` above for shared packing scans.
-
-Set `MALWEAVE_RANDS_METADATA_S3_PREFIX` to `s3://YOUR-RANDS-BUCKET/metadata`.
-`malweave data rands-die` reads the label CSVs there and derives `representations/raw/`
-in the same bucket. New Ghidra runs consume SQLite evidence from a RanDS DiE job
-created with this layout.
-It reuses `data/pe_assessment.py`, which ports the RawByteClf packing protocol.
-The scanner runs recursive, deep and heuristic JSON scans with 10 seconds per mode
-and combines detections across the original obfuscation types.
-Every source is assessed; this command does not choose a training cohort.
-
-The S3 inventory must pass the configured release counts, class counts, shard,
-metadata and size checks before any PE downloads. Each PE download is pinned to
-the audited S3 ETag and must match its advertised SHA-256 before static scanning.
-Ten workers each download one PE, run the three modes sequentially and delete
-their temporary PE. This follows RawByteClf's temporary-download lifetime.
-Only metadata and results remain locally. Samples are never executed.
-
-The current researcher explicitly requested static processing on the current
-machine. Keep private run artifacts in ignored `data/processed/`; the dataset
-card's general handling guidance still applies to other acquisition workflows.
-
-Use the existing portable DiE installation (automatically detected), or supply
-`--die-command /absolute/path/to/diec` with its required library environment:
+Download completed Kaggle outputs into `data/processed/audit/jobs/<job-id>/`.
+Pass every completed job directory to `audit-table`. The command reads each
+`state.sqlite3` and rebuilds a single CSV using the shared export schema. It
+compares tool and classifier settings and requires exactly one result per
+published source SHA-256. It rejects incomplete jobs, overlapping selections
+and source identity or transfer failures.
 
 ```bash
-mkdir -p data/processed/rands/packing-scan-s3
-nohup uv run --locked --no-default-groups malweave data rands-die run \
-  --job-dir data/processed/rands/packing-scan-s3 --workers 10 \
-  > data/processed/rands/packing-scan-s3/run.log 2>&1 < /dev/null &
+dataset=vera
+audit=packing
+jobs=(--job-dir data/processed/audit/jobs/vera-die-full)
+uv run --locked malweave data dataset-storage audit-table --dataset "$dataset" \
+  --audit "$audit" --profile "$profile" "${jobs[@]}"
 ```
 
-The CLI loads the private `.env` for AWS profile/region and the S3 prefix.
-It retries unavailable S3 startup requests every 60 seconds, showing
-`waiting_for_s3`; use `--retry-seconds 0` to fail immediately. A failed release
-contract stops the job. `--limit N` caps pending scans after the full release
-audit, for a controlled first run. Rerun the same command/directory to resume;
-recorded outcomes, including failures, are retained and skipped. Changed dataset,
-tool, rule or scanner identities require a new job directory. Per-source transfer
-failures are recorded; AWS performs bounded request retries. They are not silently
-reclassified or retried on resume. Low disk space stops further scheduling after
-recording the resource failure.
+For a split run, include one `--job-dir` per part in `jobs`. For native/.NET,
+set `audit=native-dotnet` and list its job directories. Review
+`data/processed/audit/releases/<dataset>/packing.csv` or `native-dotnet.csv`
+before publishing. The file includes explicit tool outcomes or runtime verdicts
+for all sources.
 
 ```bash
-uv run --locked --no-default-groups malweave data rands-die status \
-  --job-dir data/processed/rands/packing-scan-s3
-tail -f data/processed/rands/packing-scan-s3/run.log
+uv run --locked malweave data dataset-storage audit-table --dataset "$dataset" \
+  --audit "$audit" --profile "$profile" "${jobs[@]}" --publish
+uv run --locked malweave data dataset-storage verify --dataset "$dataset" --profile "$profile"
 ```
 
-`progress.json` and the flushed JSON-line log update every five seconds, even
-while an S3 call is pending. Inspect the PID in `pid.json` with `ps -p PID`;
-`kill -TERM PID` stops the runner, waiting for bounded active tasks to finish.
-Interrupted tasks without a committed result are attempted again on resume.
-Progress includes totals, failures, class coverage, runtime and result sizes.
-`summary.json` is written at completion or a limit stop. `release-audit.json`
-and `tools.json` record release and scanner identities.
+`--publish` rechecks the jobs and registers the CSV checksum in `dataset.json`.
+It writes the single table to `audit/packing.csv` or `audit/native-dotnet.csv`.
+Re-publishing the same table is safe. A different object at the canonical path
+requires review before it can be replaced. Use `publish-audit` for per-job
+SQLite evidence. The resulting layout is defined in the [S3 dataset layout](../datasets/s3-layout.md).
 
-`state.sqlite3` uses WAL and FULL synchronization and commits each source result.
-The `result.evidence_gzip` column holds the complete gzip-compressed UTF-8 JSON
-record: metadata, S3 identity, verified input digest, `file` evidence and all
-three DiE commands, stdout/stderr, parsed reports, errors and runtimes. Its digest
-is in `result.evidence_sha256`; the `source` table supplies source inventory and
-labels. These records support rebuilding statistics without rescanning. A missing,
-invalid or timed-out DiE mode cannot establish a negative packing result. A positive
-match in another mode remains recorded, with the overall tool failure counted.
-This DiE-only workflow does not generate LIEF/extraction evidence or EXE products.
+## Import the official RanDS RAW archive
+
+Use the [upstream RanDS archive](../datasets/rands.md) to publish a RAW release.
+Set `MALWEAVE_RANDS_ZIP_PASSWORD` in the private environment according to the
+upstream access instructions. The plan pins archive identity, source paths and
+labels. The run verifies CRC, SHA-256 and the S3 upload checksum. Choose a local
+ZIP for predictable IO or use the importer's bounded Drive ranges.
+
+```bash
+job=data/interim/rands/raw-import
+archive=/path/to/RanDS_PE_Dataset.zip
+uv run --locked malweave data rands-import-raw plan --job-dir "$job" --archive "$archive" --parts 10
+uv run --locked malweave data rands-import-raw run --job-dir "$job" --profile "$profile" \
+  --all --archive "$archive" --extract-workers 4 --workers 16
+uv run --locked malweave data rands-import-raw finalize --job-dir "$job" --profile "$profile"
+```
+
+Reuse the plan and destination on resume. `--part N` selects one part. Omit
+`--archive` from plan and run to use Drive. Finalization verifies the complete
+S3 inventory and publishes it with the two original CSVs and the `raw-verified`
+receipt.
 
 ## Streaming RanDS Ghidra DIS/DEC
 
-The [checkpoint direction plan](lmlm-checkpoints.md#approved-rands-disdec-extraction)
-records the approved extraction scope and distinguishes it from training.
-`malweave data rands-ghidra` reads an existing `rands-die` job **without writing to
-it**, checks its passing release audit, source inventory and metadata checksums,
-and freezes admission from the stored complete DiE evidence. It requires
-`Arch=I386`, `Packed=false`, and three valid negative DiE reports. It does not
-rerun DiE. Missing reports, timeouts, detected obfuscation and metadata rejection
-remain visible in `selection.csv` and `selection.json`; corrupted or conflicting
-evidence stops preparation before downloads.
-
-Install/validate a compatible Ghidra and Java runtime separately, then run the
-synthetic integration check before processing original PEs. The repository's
-external-tool bootstrap currently proposes Ghidra 11.2.1 with JDK 21; an installed
-Java 25 alone does not establish compatibility. A full JDK, including `javac`, is
-required. The approved local installation, synthetic verification and 32-PE pilot
-are complete. Full-corpus execution awaits review of the pilot's DEC failures,
-runtime and output storage.
-
-For a fresh job, a bounded two-batch pilot uses the production schedule. Point
-`RANDS_DIE_JOB` to the path of a completed `rands-die` directory with the release
-audit and SQLite.
+This workflow extracts disassembly and decompilation views. Install Ghidra and
+Java using the [environment guide](../development/environment.md), then run
+`make e2e-ghidra` on synthetic inputs. Set `MALWEAVE_RANDS_METADATA_S3_PREFIX` to
+the official RanDS bucket's `metadata/` prefix.
 
 ```bash
+die_job=data/processed/audit/jobs/rands-ghidra-packing-full
+ghidra_job=data/processed/audit/jobs/rands-ghidra-disdec-pilot
+uv run --locked --no-default-groups malweave data rands-die run --job-dir "$die_job"
 uv run --locked --no-default-groups malweave data rands-ghidra run \
-  --die-job "${RANDS_DIE_JOB:?Set RANDS_DIE_JOB to the completed RanDS DiE job}" \
-  --job-dir data/processed/rands-ghidra-review \
-  --analyze-headless "$GHIDRA_ROOT/support/analyzeHeadless" \
-  --limit 32
+  --die-job "$die_job" --job-dir "$ghidra_job" \
+  --analyze-headless "$GHIDRA_ROOT/support/analyzeHeadless" --limit 32
+uv run --locked --no-default-groups malweave data rands-ghidra status --job-dir "$ghidra_job"
 ```
 
-The schedule is fixed to **16 source workers**, one CPU per Ghidra process and
-batches of at most 16. It downloads the first batch, starts processing it, and
-downloads one next batch concurrently. Each worker runs DIS then DEC in separate
-headless processes. Thus at most 16 Ghidra processes run simultaneously, with at
-most 32 staged PE inputs. Imported projects, logs and outputs consume additional
-disk. No third download batch starts until the old batch scratch is removed.
-Tail batches can contain fewer than 16 sources.
+`rands-die` produces the release and packing evidence used by `rands-ghidra`.
+Admission requires metadata `Arch=I386`, `Packed=false` and three valid negative
+DiE reports. The selection records reasons for excluded sources. The Ghidra
+runner verifies each download and processes at most 16 sources at once. The
+separate DIS and DEC processes use a 1,024 MiB JVM heap by default. The runner
+can stage one additional batch and keeps complete and partial outputs in the
+private job directory. Measure memory, disk, throughput and failure rates with
+the bounded run before scheduling the complete set.
 
-Every download uses the audited ETag and verifies length and SHA-256 before
-Ghidra. Results are committed independently for DIS and DEC in SQLite WAL with
-FULL synchronization. Batch cleanup runs after both views have terminal records;
-it deletes only the job's PE/project/log/temporary-cache scratch, retaining result evidence,
-normalized output and partial output. Shutdown stops Ghidra process groups,
-waits for bounded S3 requests, commits available results, then cleans scratch.
-Startup removes stale scratch only after validating the saved job contract.
-Java/Ghidra temporary directories and native `TMPDIR` are isolated under each
-view's scratch, including when an inherited environment points elsewhere.
-
-Default heap is 1,024 MiB per JVM (`--heap-mb`), with additional native/OS memory
-outside that limit. Sixteen workers were measured on the current machine in the
-bounded pilot; this does not establish full-corpus capacity. The runner reserves
-5 GiB free disk (`--min-free-gib`) plus planned PE
-staging space and stops scheduling when the reserve cannot be maintained.
-Projects and representations may grow during a task; this reserve is not a bound
-on their maximum size. Measure RSS, disk expansion, throughput and class-specific
-failure rates in the pilot before a full run.
-
-```bash
-uv run --locked --no-default-groups malweave data rands-ghidra status \
-  --job-dir data/processed/rands-ghidra-review
-```
-
-`progress.json` refreshes while waiting and after batches. `summary.json` and
-`dis-manifest.csv`/`dec-manifest.csv` are rebuilt from durable state at orderly
-exit, including interruption. `state.sqlite3` contains selection decisions,
-transfer attempts and gzip-compressed per-view evidence: commands, complete
-stdout/stderr, ETag/hash verification and output digests. Normalized complete
-outputs are under `representations/{dis,dec}`; nonempty incomplete outputs are
-under `partial/{dis,dec}` and are counted as failures. Exit code zero and a
-nonempty file alone cannot establish successful extraction: the script must
-confirm completion, analysis must not time out, and decompiler failures must be
-absent. Preserve upstream scripts and normalization rules for attribution.
-
-For an unchanged job contract, rerunning without `--limit` continues after full-run
-approval and storage planning. The recorded 2026-11-02 pilot used the runner before
-temporary-directory isolation. Use a fresh job directory with the revised runner
-and retain any recovered artifacts from the pilot as historical evidence.
-Resume automatically skips every recorded terminal view, including failures, and
-retries only uncommitted views. A crash after DIS commits can resume just DEC.
-Changed tool/script/runner identities, metadata, inventory or admission evidence
-require a new job directory. Resume checks recorded output digests before reuse.
-Keep the job directory private and outside Git; it contains sample identities
-and extracted representations. Output storage for the whole corpus must be
-sized from measured expansion; streaming inputs does not bound retained output.
-This streaming runner stores outputs locally. S3 publication and remote-backed
-output eviction are not implemented here and require a separate storage plan.
-
-### Experimental shared analysis benchmark
-
-`--execution-mode shared-full` uses one import and one full DEC-style analysis,
-then runs `Disassembler.java` and `Decompiler.java` in the same JVM. The default
-mode remains `separate`. Shared analysis omits DIS's preScript that disables
-`Stack` and `Decompiler Parameter ID`; output equivalence must be measured before
-adopting this analysis profile. The researcher requested a bounded timing comparison
-against the same 32 original sources as the separate-process pilot. This is not
-approval for a full-corpus run or a change to training inputs.
-
-```bash
-uv run --locked --no-default-groups malweave data rands-ghidra run \
-  --die-job "${RANDS_DIE_JOB:?Set RANDS_DIE_JOB to the completed RanDS DiE job}" \
-  --job-dir data/processed/rands-ghidra-shared-full-revised \
-  --analyze-headless "$GHIDRA_ROOT/support/analyzeHeadless" \
-  --execution-mode shared-full --limit 32
-```
-
-The same 16 workers, two-batch PE limit, heap and script timeouts apply. One
-process has a 780-second hard limit for analysis plus both scripts and overhead.
-Each view's completion/error markers are read only from its own script's log
-prefix. A completed DIS can succeed even when DEC later fails or the process
-times out. A script that never starts is recorded as `not_started`; partial
-outputs remain evidence. Both per-view results are committed after the shared
-process returns; an interruption before that can require repeating uncommitted
-work. Resume requests only missing views. Per-view `seconds` in this mode includes
-the shared process wall time and overlaps between views; do not add DIS and DEC
-totals to infer elapsed time. Execution mode is part of the immutable job contract.
-
-## RawMal-TF EXE extraction and resume
-
-The [S3 layout](../datasets/s3-layout.md#bucket-contents) records the published
-EXE manifest. Use it when preparing experiments. For a RawMal-TF extraction job
-on an unpublished bucket, use the matching ingestion snapshot, canonical RAW
-objects and a profile with bucket access.
-
-```bash
-uv run --locked malweave data rawmal-exe \
-  --job-dir data/processed/rawmal/exe-job \
-  --bucket "$RAWMAL_BUCKET" --account "$RAWMAL_AWS_ACCOUNT" --profile "$RAWMAL_PROFILE"
-```
-
-The command validates `metadata/ingestion.sqlite`, processes SHA-256-verified
-sources in batches of 16 with 16 workers, and writes content-addressed EXE objects
-under `representations/exe/`. Conversion state goes to
-`audit/jobs/rawmal-exe/state.sqlite3`, which a fresh local job can restore.
-Use `--limit` to bound attempts and allow scratch for the active batch and a
-5 GiB reserve. The command writes `representations/exe/manifest.csv` once all
-sources have an outcome. For an existing published bucket, fetch its verified
-manifest with `dataset-storage fetch --dataset rawmal --artifact exe-manifest`.
-This extractor writes to a private staging bucket prepared from the pinned
-ingestion snapshot and canonical RAW objects.
-
-For Assemblage project-disjoint splits, use the build and license provenance
-described in the [Assemblage dataset card](../datasets/assemblage.md).
+`state.sqlite3` retains selection, per-view commands, outcomes and output
+digests. `status` reports progress. The runner creates local manifests and
+`representations/dis/` and `representations/dec/` inside the job directory.
+Rerun the same contract to process uncommitted views. The experimental
+`--execution-mode shared-full` uses one analysis for both views.

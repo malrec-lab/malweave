@@ -19,26 +19,33 @@ import time
 
 from malweave.data.audit_reporting import read_audit_state
 from malweave.data.dataset_audit import (
-    DATASETS,
     ObjectVersionMismatch,
     SourceDigestMismatch,
-    _digest_rows,
     _s3_client,
-    _sha_pattern_ok,
     _stream_full_file,
-    load_sources_csv,
 )
-from malweave.data.dataset_storage import require_published_inventory
-from malweave.data.die_tools import rule_digest
+from malweave.data.dataset_inventory import (
+    join_audit_labels,
+    load_sources_csv,
+    source_rows_digest,
+    valid_sha256,
+)
+from malweave.data.dataset_specs import dataset_spec
+from malweave.data.dataset_storage import dataset_input_dir, require_published_inventory
+from malweave.data.die_tools import (
+    DIE_TIMEOUT_PER_MODE_SECONDS,
+    FILE_TIMEOUT_SECONDS,
+    die_database,
+    require_die_version,
+    rule_digest,
+)
 from malweave.data.pe_assessment import DIEC_MODES, assess_file, assess_packing
 from malweave.data.rands_die import DiskProgress, _counts, _stop_signals
 from malweave.data.rands_pe_assessment import _resolve_executable
-from malweave.data.s3_layout import RAW_PREFIX, account_id
+from malweave.data.s3_layout import INVENTORY, RAW_PREFIX, account_id
 from malweave.data.storage_io import DataError, digest, job_lock, json_write
 from malweave.training.contracts import _private_path
 
-RELEASES = {"rands": 215404, "vera": 38282, "rawmal": 78934, "assemblage": 86585}
-TIMEOUT_SECONDS = 10
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
@@ -62,32 +69,13 @@ def _load_inventory(
     dataset: str, labels_csv: Path | None, inventory: Path | None = None
 ) -> list[dict]:
     rows, _ = load_sources_csv(dataset, inventory)
-    expected = RELEASES[dataset]
-    if len(rows) != expected:
-        raise DataError(f"Expected {expected} sources in {dataset}; found {len(rows)}.")
+    spec = dataset_spec(dataset)
+    if spec.raw_sources is not None and len(rows) != spec.raw_sources:
+        raise DataError(f"Expected {spec.raw_sources} sources in {dataset}; found {len(rows)}.")
     if labels_csv is not None:
-        if dataset != "rawmal":
-            raise DataError("Task label CSV is supported for RawMal-TF.")
-        with labels_csv.open(newline="", encoding="utf-8-sig") as file:
-            labels = {}
-            for row in csv.DictReader(file):
-                sha = row["sha256"]
-                if sha in labels:
-                    raise DataError("Duplicate SHA-256 in RawMal-TF task labels.")
-                labels[sha] = row
-        if labels.keys() != {row["sha256"] for row in rows}:
-            raise DataError("RawMal-TF task labels must cover the same inventory.")
-        for row in rows:
-            labels_row = labels[row["sha256"]]
-            branch = labels_row["branch"]
-            if branch not in {"type", "family"}:
-                raise DataError("RawMal-TF task label branch must be type or family.")
-            row["label"] = branch
-            row["extra"] = {
-                **row["extra"],
-                "type_labels": labels_row["type_labels"],
-                "family_labels": labels_row["family_labels"],
-            }
+        if spec.audit_labels is None:
+            raise DataError(f"Audit task labels are not registered for {dataset}.")
+        join_audit_labels(rows, labels_csv, spec.audit_labels)
     return rows
 
 
@@ -139,7 +127,7 @@ def _scan(client, row: dict, job: Path, die: str, file: str, timeout_per_mode: i
             temporary.flush()
             path = Path(temporary.name)
             evidence["source_hash_status"] = "verified"
-            evidence["file"] = assess_file(file, path, TIMEOUT_SECONDS)
+            evidence["file"] = assess_file(file, path, FILE_TIMEOUT_SECONDS)
             packing = assess_packing(die, path, timeout_per_mode)
             evidence["packing"] = packing
             status = (
@@ -179,20 +167,23 @@ def run_dataset_die(
     retry_errors: bool = False,
 ) -> dict:
     """Scan originals with a bounded queue and commit each completed attempt."""
-    if dataset not in RELEASES:
-        raise DataError(f"Unsupported packing dataset: {dataset!r}.")
+    dataset_spec(dataset)
     if workers < 1 or (limit is not None and limit < 1):
         raise DataError("Workers and limit must be positive.")
     _private_path(job, "dataset DiE job directory")
-    timeout_per_mode = TIMEOUT_SECONDS if timeout_per_mode is None else timeout_per_mode
+    timeout_per_mode = (
+        DIE_TIMEOUT_PER_MODE_SECONDS if timeout_per_mode is None else timeout_per_mode
+    )
     if timeout_per_mode < 1:
         raise DataError("DiE timeout per mode must be at least one second.")
     rows = _load_inventory(dataset, labels_csv, inventory)
-    require_published_inventory(dataset, inventory or DATASETS[dataset], profile=profile)
+    require_published_inventory(
+        dataset, inventory or dataset_input_dir(dataset) / INVENTORY, profile=profile
+    )
     if sha_list is not None:
         requested = [line.strip() for line in sha_list.read_text().splitlines() if line.strip()]
         wanted = set(requested)
-        if not wanted or len(wanted) != len(requested) or not all(map(_sha_pattern_ok, wanted)):
+        if not wanted or len(wanted) != len(requested) or not all(map(valid_sha256, wanted)):
             raise DataError("Pass a nonempty SHA list with unique lowercase SHA-256 values.")
         rows = [row for row in rows if row["sha256"] in wanted]
         if len(rows) != len(wanted):
@@ -204,19 +195,21 @@ def run_dataset_die(
     version = subprocess.run(
         [die, "--version"], capture_output=True, text=True, check=True, timeout=10
     ).stdout.strip()
+    require_die_version(version)
     contract = {
         "schema": 1,
         "method": "dataset-die",
         "dataset": dataset,
-        "inventory_sha256": _digest_rows(rows),
+        "inventory_sha256": source_rows_digest(rows),
         "die_version": version,
         "die_sha256": digest(tool),
-        "rules_sha256": rule_digest(tool.parent / "db"),
+        "rules_sha256": rule_digest(die_database(die)),
         "file_sha256": digest(Path(file)),
         "protocol_sha256": digest(Path(__file__).with_name("pe_assessment.py")),
         "runner_sha256": digest(Path(__file__)),
         "modes": list(DIEC_MODES),
         "timeout_per_mode_seconds": timeout_per_mode,
+        "file_timeout_seconds": FILE_TIMEOUT_SECONDS,
     }
     contract["raw_prefix"] = RAW_PREFIX + "/"
     encoded = json.dumps(contract, sort_keys=True)

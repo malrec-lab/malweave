@@ -1,78 +1,40 @@
-# MalWeave Agent Instructions
+# MalWeave agent instructions
 
-## Mission
+## Working agreement
 
-- Build a beginner-friendly, reproducible research codebase for reproducing and extending
-  malware language-modeling papers.
-- Distinguish a faithful paper protocol from a dataset or methodology extension. Record every
-  intentional divergence in configuration and maintained documentation.
+- Write maintained docs in English. Describe the official releases, supported commands and artifact layout in the present tense. Keep execution history and measurements in private run records.
+- Distinguish a paper protocol from a research extension. Record the configuration and rationale for each approved deviation. Keep study design and approvals in the researcher's study records.
+- Treat raw PEs as potentially live malware. Use authorized private storage and static processing only. Keep source bytes immutable and use synthetic, redistributable test fixtures. Keep samples, identities, private URLs, credentials, manifests, representations and checkpoints out of Git.
+- When contributing code, follow [Commits and pull requests](CONTRIBUTING.md#commits-and-pull-requests) for focused Conventional Commits, PR titles and descriptions.
 
-## Language
+## Naming
 
-- All maintained documentation (README files, mkdocs pages, run README/RESULTS summaries)
-  is written in English. Chat discussion with the researcher may stay in Vietnamese.
-- Historical evidence and third-party texts are kept as recorded. When a document is
-  translated, the translation must carry a dated translation note; raw evidence files
-  (logs, JSON receipts, inventories) are never rewritten.
+- Python modules, functions and variables use `snake_case`. Classes use `PascalCase`. Name an item for its responsibility, input or output. Use `source_sha256` and `exe_sha256` when both identities are in scope.
+- Use the registered dataset ID for CLI arguments and local directory names. Register bucket slugs and source-specific properties in `malweave/data/dataset_specs.py`.
+- Use lowercase hyphenated job and run IDs that identify the dataset, operation and scope. Use the same ID in the local job directory and S3 evidence key. Read the [S3 naming conventions](docs/mkdocs/docs/datasets/s3-layout.md#naming-conventions) for canonical paths, filenames and object keys.
+- Name notebooks `<order>-<initials>-<topic>.ipynb` and keep them focused on configuration, invocation and presentation.
 
-## Safety
+## Code design and SOLID
 
-- Treat raw PE files as live malware and handle them as data for authorized research.
-  Static inspection, dataset preparation, model training on their bytes, and transfers to the
-  researcher's authorized private storage or GPU/Kaggle environments are permitted within the
-  requested task scope. Keep samples access-controlled; do not publicly redistribute them.
-- Never execute samples or open them with interactive applications. Read them only as needed
-  for the requested static analysis or training workflow. Do not modify source samples in place.
-- Never commit raw samples, sample hashes, sample inventories, private URLs, credentials,
-  extracted representations, checkpoints, or run artifacts.
-- Tests must use synthetic, redistributable fixtures. Do not copy real malware bytes into tests.
-- Full-corpus processing requires a passing release audit, durable per-source progress, resumable
-  output, and aggregate failure, runtime, output-size, and class-specific coverage reporting.
+- Give each module one responsibility. Keep CLI and notebook entry points thin. Put reusable data behavior in `malweave/data/` with tests in `tests/data/`.
+- Extend dataset support through registration and source adapters. Keep archive formats, source labels and ingestion rules at the dataset boundary. Share inventory validation, S3 access, audit scheduling, EXE extraction and export contracts across datasets. Require every adapter to follow the same input, output and failure contract.
+- Use one implementation and one owner for a shared rule, schema or default. Extend a stable interface through its existing configuration or adapter. Introduce an interface when it defines a real substitution or test boundary. Prefer composition and small functions with explicit inputs and outputs.
+- Use existing names and functions where behavior matches. Keep IO at explicit boundaries and pass storage clients into reusable workers. Keep imports free of side effects. Remove unused paths, helpers and settings when replacing an implementation.
+- Use `uv` for dependencies and commands. Keep native tool versions and setup reproducible. Attribute ports and verify behavior against the source implementation.
 
-## Research Invariants
+## Research invariants
 
-- Preserve source provenance and calculate deterministic digests for derived representations.
-- Split data before fitting tokenizers, normalizers, feature selectors, resampling, or tuning.
-- Prevent the same source or equivalent representation group from crossing data splits.
-- Report missing, malformed, filtered, and failed samples; never silently discard them.
-- Preserve per-source evidence from the LMLM tools (`file`, DiE recursive/deep/heuristic, LIEF):
-  command/output/error and tool identity, complete DiE reports, LIEF structured PE output and
-  section extraction ranges/warnings. Link reports by source/input/output digests and retain
-  evidence for rejected samples. Statistics and exports must be rebuildable without rescanning.
-  Mark missing historical evidence explicitly; never reconstruct it from summary claims.
-- Keep dataset-specific assumptions in committed config and dataset/workflow documentation.
+- Pin source identity and calculate deterministic representation digests. Report missing, malformed, filtered and failed sources.
+- Preserve per-source commands, tool identity, outputs, errors and LIEF extraction ranges. Link evidence by input and output digest. Use durable, resumable state and review coverage, failure counts, runtime and output sizes before full-corpus processing. Preserve evidence files as recorded and identify missing evidence explicitly.
+- Freeze source and representation groups before splitting. Fit tokenizers, selectors, resampling and tuning on their allowed partitions. Keep experiment choices in configuration and record the resolved configuration with each run.
 
-## Implementation
+## Read before changing
 
-- Put reusable data code in `malweave/data/` and focused tests in `tests/data/`.
-- Use one documented Python CLI instead of adding dataset-specific shell entrypoints.
-- Port RawByteClf behavior one small unit at a time. Add attribution and regression tests; do not
-  copy broad utility modules or environment-specific orchestration wholesale.
-- Use `uv` for dependencies and commands. Do not install undeclared packages with `pip`.
-- Do not add scheduled dependency-update bots or repository automation without an explicit
-  maintainer request.
-- Keep imports and path resolution side-effect free. Do not create directories on package import.
+- Dataset scope, artifact names or S3 keys. Read the [dataset catalog](docs/mkdocs/docs/datasets/index.md) and [S3 layout](docs/mkdocs/docs/datasets/s3-layout.md).
+- PE audit or extraction. Read [data preparation](docs/mkdocs/docs/workflows/data-preparation.md).
+- Training or evaluation policy. Read the [research overview](docs/mkdocs/docs/workflows/research-protocol.md) and the relevant workflow.
+- Dependencies or supported runtimes. Read the [environment guide](docs/mkdocs/docs/development/environment.md).
 
-## Required Checks
+## Verification
 
-- Run focused tests while developing and `make check` before handing off changes.
-- For data changes, review schema correctness, leakage risk, provenance, failure accounting, and
-  safety before style or performance concerns.
-
-## Task Routing
-
-- Read `docs/mkdocs/docs/datasets/rands.md` before changing RanDS handling.
-- Read `docs/mkdocs/docs/workflows/data-preparation.md` before changing PE/EXE data preparation.
-- Read `docs/mkdocs/docs/workflows/research-protocol.md` before changing research work. The
-  current Mini/Tiny BiMamba study design is owned and maintained outside this repository.
-  A/C/E1/E2 are earlier RanDS runs.
-- Distinguish verified facts, researcher-approved choices and pending proposals. Existing code
-  or config is not scientific approval. Discuss new research choices before implementing them.
-- Keep the current paper design and decisions outside this repository, runnable commands in
-  MalWeave's workflow guides and measured results in their private run artifacts. Link to
-  maintained content.
-- Remove obsolete documentation instead of archiving it. When continued relevance or decision
-  status is unclear, ask the researcher before keeping or removing it. Preserve results and
-  evidence that support reproducibility.
-- Read `docs/mkdocs/docs/development/environment.md` before changing dependencies or supported
-  Python/tool versions.
+Run focused tests and `make check`. For data changes, verify the inventory and schema, source provenance, leakage policy, failure accounting and resume behavior. Keep examples aligned with the CLI and publish operational guidance in the existing workflow guide.

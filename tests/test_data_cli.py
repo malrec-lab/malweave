@@ -25,7 +25,7 @@ def test_data_cli_without_training_dependencies(tmp_path):
         root = Path(sys.argv[1])
         cli.DOTENV_PATH = root / "absent.env"
         from malweave.data import die_tools
-        die_tools.setup_die = lambda path: {"die": "3.21", "environment": "fixture"}
+        die_tools.setup_die = lambda path: {"die": "4.0.0", "environment": "fixture"}
         assert cli.main(["data", "die-setup"]) == 0
         assert cli.main([
             "experiment", "rands-smoke", "--work-dir", str(root / "unused"),
@@ -42,6 +42,6 @@ def test_data_cli_without_training_dependencies(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert '"die": "3.21"' in result.stdout
+    assert '"die": "4.0.0"' in result.stdout
     assert "--no-default-groups --group train" in result.stderr
     assert not (Path(tmp_path) / "unused").exists()

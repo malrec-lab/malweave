@@ -2,6 +2,37 @@
 
 MalWeave treats environment changes as part of the research record. A pull request that changes a dependency, supported Python version, or execution tool must update the lockfile and relevant documentation in the same change.
 
+## Commits and pull requests
+
+Contribute each change through a branch, focused commits and a pull request.
+Keep each commit independently reviewable and each PR scoped to one purpose.
+Fold temporary fixups into the relevant commits before merging.
+
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) for
+commit subjects and PR titles. Write a short English description that names
+the actual change.
+
+```text
+<type>(<scope>): <description>
+fix(audit): verify DiE evidence before publication
+docs(datasets): document the canonical inventory
+```
+
+Use a meaningful scope where helpful. Choose `feat`, `fix`, `docs`, `refactor`,
+`perf`, `test`, `build`, `ci`, `chore` or `revert` according to the change.
+Use `!` before the colon and a `BREAKING CHANGE:` footer for incompatible
+changes. With squash merge, use the PR title as the resulting commit subject.
+
+Write the PR description in English with three sections.
+
+- **Summary** explains what changes.
+- **Motivation** explains the problem or links the issue.
+- **Verification** lists checks and their outcomes. State any relevant checks still pending and why.
+
+Describe compatibility, schema or workflow changes when they affect existing
+users. Keep the PR description specific enough to review without reading the
+contributor's chat or local notes.
+
 ## Canonical Environment
 
 - Use uv 0.11.9; `pyproject.toml` rejects other uv versions.
@@ -36,7 +67,8 @@ make check
 Commit both `pyproject.toml` and `uv.lock`. Review transitive changes in `uv.lock`; do not accept a broad upgrade when only one package was intended to change. For a controlled update, use:
 
 ```bash
-uv lock --upgrade-package <package>
+package=pytest
+uv lock --upgrade-package "$package"
 ```
 
 Dependency updates are maintainer-initiated rather than scheduled automatically. Make each update

@@ -1,4 +1,4 @@
-# Approved metadata round with exact model-input deduplication; no DiE gate.
+# Metadata cohort with exact model-input deduplication.
 experiment:
   dataset: rands
   kind: benchmark

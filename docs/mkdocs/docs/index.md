@@ -1,14 +1,12 @@
 # MalWeave
 
-MalWeave contains the dataset audit, extraction, training and evaluation code.
-The current paper design and open research decisions are maintained outside
-this repository.
+MalWeave prepares Windows PE data and trains and evaluates malware language
+models.
 
-- [Research overview](workflows/research-protocol.md) maps the current study to the implementation.
-- [Data preparation](workflows/data-preparation.md) covers the four audited datasets.
-- [RanDS checkpoint experiments](workflows/lmlm-checkpoints.md) documents the earlier A/C/E1/E2 runs.
-- The [RanDS scratch baseline](workflows/rands-scratch.md) is paused.
+- [Official datasets](datasets/index.md) defines the four published releases.
+- [Data preparation](workflows/data-preparation.md) covers staging, audits and EXE extraction.
+- [Research overview](workflows/research-protocol.md) maps the study to the implementation.
+- [Checkpoint and MalConvGCT workflows](workflows/lmlm-checkpoints.md) and [EXE scratch training](workflows/rands-scratch.md) describe model operation.
 
-For development, read [getting started](getting-started.md),
-[project structure](project-structure.md) and [environment](development/environment.md).
-Use the [dataset catalog](datasets/index.md) for source-specific facts.
+For development, use [getting started](getting-started.md),
+[project structure](project-structure.md) and the [environment guide](development/environment.md).

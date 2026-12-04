@@ -29,7 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from malweave.data.dataset_config import RandsDatasetConfig
-from malweave.data.pe_assessment import DIEC_MODES, _types
+from malweave.data.pe_assessment import DIEC_MODES, obfuscation_types
 from malweave.data.rands import SHA256_PATTERN, load_rands_metadata
 from malweave.data.rands_die import _download, _stop_signals
 from malweave.data.rands_ghidra import (
@@ -108,7 +108,7 @@ def _admission(row: sqlite3.Row, metadata: dict[str, Any]) -> str:
             or not detects
             or not all(isinstance(d, dict) and isinstance(d.get("values"), list) for d in detects)
             or not any(d.get("filetype") in {"PE", "PE32", "PE32+", "PE64"} for d in detects)
-            or _types(detects)
+            or obfuscation_types(detects)
         ):
             return "die_invalid_negative"
     return "eligible"

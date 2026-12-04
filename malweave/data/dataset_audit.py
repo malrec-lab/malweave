@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
-import csv
 import hashlib
 import json
 from pathlib import Path
@@ -20,15 +18,13 @@ import pefile
 
 from ..training.contracts import _private_path
 from .audit_reporting import METHOD, canonical_job_identity, summarize
+from .dataset_inventory import load_sources_csv, source_rows_digest
+from .dataset_specs import dataset_spec
 from .dataset_storage import dataset_input_dir, require_published_inventory
 from .rands_die import DiskProgress, _stop_signals
 from .s3_layout import (
-    DATASET_SLUGS,
     INVENTORY,
-    RAW_PREFIX,
     account_id,
-    dataset_bucket,
-    sharded_key,
 )
 from .storage_io import DataError, job_lock, json_write
 
@@ -152,83 +148,6 @@ def _sha256(data: bytes) -> str:
 # (dicts) and a dict of excluded-format counts. Rows are frozen into the job
 # identity via ``sources_digest``.
 # ---------------------------------------------------------------------------
-
-
-def _sha_pattern_ok(value: str) -> bool:
-    return (
-        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-    )
-
-
-def _digest_rows(rows: Iterable[dict]) -> str:
-    canonical = json.dumps(sorted(rows, key=lambda r: r["sha256"]), sort_keys=True)
-    return _sha256(canonical.encode())
-
-
-DATASETS = {dataset: dataset_input_dir(dataset) / INVENTORY for dataset in DATASET_SLUGS}
-
-
-def load_sources_csv(
-    dataset: str, inventory: Path | None = None
-) -> tuple[list[dict], dict[str, int]]:
-    """Load the dataset's flat sources CSV (the single per-dataset inventory file).
-
-    Required columns: ``sha256, s3_key, size, etag``; optional: ``label``,
-    ``clr_present``. Everything else the audit needs is derived here.
-    """
-    path = inventory if inventory is not None else DATASETS[dataset]
-    if not path.exists():
-        raise DataError(f"missing sources CSV for {dataset!r}: {path}")
-    rows: list[dict] = []
-    excluded: dict[str, int] = {}
-    seen: set[str] = set()
-    bucket = dataset_bucket(dataset, account_id())
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        if not {"sha256", "s3_key", "size", "etag"}.issubset(reader.fieldnames or ()):
-            raise DataError("Inventory requires sha256, s3_key, size and etag columns.")
-        for row in reader:
-            sha = row["sha256"]
-            if not _sha_pattern_ok(sha):
-                raise DataError(f"{dataset} source with invalid sha256: {sha!r}")
-            if sha in seen:
-                raise DataError(f"duplicate {dataset} sha256: {sha}")
-            key, size, etag = row["s3_key"], row["size"], row["etag"]
-            if key != sharded_key(RAW_PREFIX, sha):
-                raise DataError("Use the published S3 inventory with canonical RAW keys.")
-            if (
-                not size
-                or not size.isascii()
-                or not size.isdecimal()
-                or int(size) < 1
-                or not etag
-                or not etag.strip()
-            ):
-                raise DataError("Inventory rows require a positive size and pinned ETag.")
-            seen.add(sha)
-            rows.append(
-                {
-                    "dataset": dataset,
-                    "sha256": sha,
-                    "bucket": bucket,
-                    "key": key,
-                    "size": int(size),
-                    "etag": etag,
-                    "label": row.get("label") or None,
-                    "extra": {
-                        k: v
-                        for k, v in row.items()
-                        if k not in {"sha256", "s3_key", "size", "etag", "label"}
-                    },
-                }
-            )
-    if not rows:
-        raise DataError("The S3 inventory is empty.")
-    if dataset == "rawmal":
-        # Only PE rows are listed in rawmal/inventory.csv; non-PE formats were
-        # excluded during conversion and are counted from the frozen inventory
-        excluded = {"non_pe_formats": 110017}
-    return rows, excluded
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +389,7 @@ def _identity(dataset: str, rows: list[dict], excluded: dict[str, int], config: 
         "method": METHOD,
         "dataset": dataset,
         "sources_count": len(rows),
-        "sources_sha256": _digest_rows(rows),
+        "sources_sha256": source_rows_digest(rows),
         "excluded": excluded,
         "config": config,
         "pefile_version": pefile.__version__,
@@ -511,17 +430,13 @@ def run_dataset_audit(
     """
     if workers < 1 or (limit is not None and limit < 1):
         raise DataError("workers and limit must be positive")
-    if dataset not in DATASETS:
-        raise DataError(f"unknown dataset {dataset!r}; expected one of {sorted(DATASETS)}")
+    dataset_spec(dataset)
     job_dir = Path(job_dir)
     _private_path(job_dir, "dataset audit job directory")
 
-    rows, excluded = (
-        load_sources_csv(dataset, inventory)
-        if inventory is not None
-        else load_sources_csv(dataset)
-    )
-    require_published_inventory(dataset, inventory or DATASETS[dataset], profile=profile)
+    inventory = inventory or dataset_input_dir(dataset) / INVENTORY
+    rows, excluded = load_sources_csv(dataset, inventory)
+    require_published_inventory(dataset, inventory, profile=profile)
     if sha_list:
         wanted = {
             line.strip()

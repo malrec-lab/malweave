@@ -5,12 +5,6 @@ import re
 
 from malweave.data.storage_io import DataError
 
-DATASET_SLUGS = {
-    "rands": "rands",
-    "vera": "vera",
-    "rawmal": "rawmal-tf",
-    "assemblage": "assemblage",
-}
 RAW_PREFIX = "representations/raw"
 EXE_PREFIX = "representations/exe"
 EXE_MANIFEST = f"{EXE_PREFIX}/manifest.csv"
@@ -21,6 +15,8 @@ RANDS_RANSOMWARE = f"{METADATA_PREFIX}/Ransomware.csv"
 DATASET_RECEIPT = "dataset.json"
 INVENTORY = "inventory.csv"
 RAWMAL_LABELS = f"{METADATA_PREFIX}/labels/rawmal-task-labels.csv"
+VERA_LABELS = f"{METADATA_PREFIX}/labels/vera_labels.csv"
+VERA_OCCURRENCES = f"{METADATA_PREFIX}/raw-occurrences.csv.gz"
 
 
 def account_id() -> str:
@@ -28,10 +24,6 @@ def account_id() -> str:
     if not re.fullmatch(r"[0-9]{12}", owner):
         raise DataError("Set MALWEAVE_S3_ACCOUNT_ID to the dataset bucket owner's AWS account ID.")
     return owner
-
-
-def dataset_bucket(dataset: str, owner: str) -> str:
-    return f"malweave-{DATASET_SLUGS[dataset]}-{owner}"
 
 
 def sharded_key(prefix: str, digest: str) -> str:

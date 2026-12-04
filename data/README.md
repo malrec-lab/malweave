@@ -1,18 +1,15 @@
-# Local Data Layout
+# Local data layout
 
-All contents below `data/` are ignored by Git. Keep the small `.gitkeep` files so the layout remains visible, but never force-add real data.
-
-| Directory | Purpose |
+| Directory | Contents |
 | --- | --- |
-| `raw/` | Immutable archives or original downloads. Do not modify in place. |
-| `external/` | Inputs managed by third parties or copied from another approved source. |
-| `interim/` | Working transformations; check provenance/run references before treating any output as disposable. |
-| `processed/` | Canonical model-ready datasets, created from versioned code and config. |
+| `raw/` | Immutable source downloads. |
+| `external/` | Third-party tools and private deployment inputs. |
+| `interim/<dataset>/` | Verified `dataset.json`, `inventory.csv` and requested metadata staged from S3. An import job can write `raw-import/` here. |
+| `processed/audit/jobs/<job-id>/` | Audit and EXE job state, evidence and exports. |
+| `processed/` | Private prepared experiment inputs and run artifacts. |
 
-For each acquisition, record the provider URL, release/revision, local retrieval date, license/terms, checksum, and preprocessing configuration in the local experiment record. Keep raw malware, sample inventories, credentials, and any restricted metadata in an approved isolated storage location. Set `MALWEAVE_DATA_DIR` to use that location without changing source code.
+Use the official releases in the [dataset catalog](../docs/mkdocs/docs/datasets/index.md).
+The [S3 layout](../docs/mkdocs/docs/datasets/s3-layout.md) defines artifact names
+and job IDs. For staging and processing commands, see [data preparation](../docs/mkdocs/docs/workflows/data-preparation.md).
 
-Dataset-specific requirements and safety guidance live in the [dataset catalog](../docs/mkdocs/docs/datasets/index.md).
-
-RanDS has been converted to EXE and uploaded to S3. Store EXE outputs with source/representation
-manifests, metadata, extraction state and reports, as defined in
-[data preparation](../docs/mkdocs/docs/workflows/data-preparation.md).
+Keep samples, inventories, credentials and generated outputs outside Git.

@@ -25,7 +25,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from malweave.data.dataset_config import RandsDatasetConfig
-from malweave.data.die_tools import rule_digest
+from malweave.data.die_tools import (
+    DIE_TIMEOUT_PER_MODE_SECONDS,
+    FILE_TIMEOUT_SECONDS,
+    die_database,
+    require_die_version,
+    rule_digest,
+)
 from malweave.data.pe_assessment import assess_file, assess_packing
 from malweave.data.rands import SHA256_PATTERN, load_rands_metadata
 from malweave.data.rands_pe_assessment import _resolve_executable
@@ -252,8 +258,8 @@ def _attempt(
             evidence["source_hash_status"] = "mismatch"
             raise DataError("Downloaded PE SHA256 does not match source identity.")
         evidence["source_hash_status"] = "verified"
-        evidence["file"] = assess_file(file, path, 10)
-        evidence["packing"] = assess_packing(die, path, 10)
+        evidence["file"] = assess_file(file, path, FILE_TIMEOUT_SECONDS)
+        evidence["packing"] = assess_packing(die, path, DIE_TIMEOUT_PER_MODE_SECONDS)
         status = (
             "success"
             if all(v == "success" for v in evidence["packing"]["modes"].values())
@@ -358,18 +364,20 @@ def run_rands_die(
     version = subprocess.run(
         [die, "--version"], capture_output=True, text=True, check=True, timeout=10
     ).stdout.strip()
+    require_die_version(version)
     contract = {
         "schema": 1,
         "prefix": prefix,
         "dataset": asdict(config),
         "die_version": version,
         "die_sha256": digest(Path(die)),
-        "rules_sha256": rule_digest(Path(die).parent / "db"),
+        "rules_sha256": rule_digest(die_database(die)),
         "file_sha256": digest(Path(file)),
         "protocol_sha256": digest(Path(__file__).with_name("pe_assessment.py")),
         "runner_sha256": digest(Path(__file__)),
         "modes": ["recursive", "deep", "heuristic"],
-        "timeout_per_mode_seconds": 10,
+        "timeout_per_mode_seconds": DIE_TIMEOUT_PER_MODE_SECONDS,
+        "file_timeout_seconds": FILE_TIMEOUT_SECONDS,
     }
     contract["raw_prefix"] = raw_prefix
     encoded_contract = json.dumps(contract, sort_keys=True)
